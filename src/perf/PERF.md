@@ -652,6 +652,69 @@ runs; WebGL: `?perf=idle-rack`, mean of 3 runs). CSS blur = `884c7e3`, no blur =
 - Limits: up to 8 panels (`MAX_BLUR_REGIONS`); a layout change caused only by inserting a
   stylesheet won't trigger a re-measure. Tour step pips and tour-arrow hover aren't frosted.
 
+## Rack impostors in the configurator (December 2026)
+
+Racks after the first used to be plain outlined boxes. They now look like the full model but
+are still boxes: 10 triangles each, all in one instanced draw (`rackImpostor.ts`,
+`RackImpostors.tsx`). The first rack stays the real model.
+
+**Bake.** The rack is rendered orthographically from five sides into one atlas of material
+properties (base color, normal, roughness, metalness, height, emissive), not lit color. It
+runs in the browser from the GLBs already loaded for the real rack, and again whenever the
+sled count changes.
+
+**Draw.** The fragment shader walks the view ray through the height map of the face it
+entered, texel by texel, using a coarse map of 16 × 16 block peaks to cross empty space. The
+hit goes through three's own lighting and writes its depth, so reflections and AO match the
+real rack. This is relief mapping on a box, not a camera-facing billboard.
+
+GPU p50, M4 Max, `?perf=configure&dpr=2`. No clear change in CPU time. Taken before the
+final fixes to the joins between racks:
+
+| Racks | Outlined boxes       | Impostors |
+| ----- | -------------------- | --------- |
+| 1     | same (no extra rack) | ~3.1ms    |
+| 24    | ~2.9ms               | ~4.5ms    |
+| 100   | ~3.0ms               | ~5.1ms    |
+
+- Cost follows the pixels the racks cover, not their number: the camera pulls back as racks
+  are added.
+- **Rebake:** ~2.4ms p50, 4.4ms worst (CPU + GPU, 461 draw calls, ~2.1M triangles), whatever
+  the rack count. In normal use only a sled-count change triggers one (a quality change does
+  too).
+- **Warm-up:** shaders compile and the first bake runs while idle after the configurator
+  opens. Longest frame going from 1 rack to 2: 30–47ms → ~17ms.
+- **Early depth rejection:** writing `gl_FragDepth` stops the GPU skipping covered
+  fragments. `EXT_conservative_depth` (`depth_greater`) plus drawing nearest first restores
+  it. Looking straight down the rows, zoomed in, at 100 racks: 7.8–10.6 → 5.8–6.9ms. No
+  measurable change in the default framing. Without the extension it draws the same, slower.
+- **Memory:** the bake's depth buffer (~16MB, estimated) is freed after every bake.
+
+Watch out for:
+
+- Three has no hook for a fragment `#extension` directive, so `enableConservativeDepth`
+  intercepts `shaderSource` for that one shader. Check it after upgrading three.
+- Sampling the ray at fixed steps instead of walking the grid skips the 1–2mm shelves, and
+  empty bays turn to noise.
+- `RACK_PITCH` must match the width of the model's body or gaps open between racks. Rays
+  leaving one rack sideways continue into its neighbour's height map for the same reason.
+
+Limits:
+
+- Surfaces none of the five views can see (bay side walls) borrow the material of their
+  front edge.
+- Every rack is baked with both side panels, though a real row only has them at its ends.
+  The bare frame is 600mm wide and the panels add ~16mm a side, so rows are slightly too
+  wide. The panels share a mesh with the top cover in `body.glb`, so fixing this means
+  splitting that mesh.
+- Zoomed in, a faint one-pixel green line from the side logo can show where racks meet.
+- Not measured on real low-end hardware. The low-quality setting halves the atlas resolution
+  and the step limit, and was only checked visually.
+
+Rejected: baking at build time. The GLBs are loaded for the real rack anyway, so it would
+add a download to save ~2ms per sled change, and the files would go stale when models
+change. Worth revisiting to bake from `lod0` with heavier antialiasing.
+
 ## Not done yet (found in this pass)
 
 - **Kiosk precache carries ~4.8MB of unused files:** every `lod0` model (~3MB,

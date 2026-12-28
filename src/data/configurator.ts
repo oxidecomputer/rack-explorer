@@ -182,20 +182,21 @@ export const RACK_DIMENSIONS_MM = { height: 2354, width: 600, depth: 1060 }
 
 /** Racks per row before starting the next row. */
 export const RACKS_PER_ROW = 10
-/** Side-by-side pitch: racks in a row stand flush against each other. */
-const RACK_PITCH_X = RACK_SIZE[0]
+/** Side-by-side pitch: the width of the rack's body, so racks in a row touch.
+ *  Slightly under RACK_SIZE, which is the envelope used for framing. */
+export const RACK_PITCH = 0.6324
 /** Row pitch: four floor tiles (each one rack wide), i.e. a two-tile rack
  *  footprint plus a two-tile (~1.2 m) aisle, so every row sits centered on
  *  the floor grid the same way the modelled rack does. */
-const ROW_PITCH_Z = 4 * RACK_SIZE[0]
+const ROW_PITCH_Z = 4 * RACK_PITCH
 
 /** Floor position of rack `i`. Rack 0 (the modelled one) sits at the origin,
  *  at the end of the front row; the row grows away to the left and further
- *  rows sit behind it, so the wireframes never block the real rack. */
+ *  rows sit behind it, so the other racks never block the modelled one. */
 export function getRackPosition(i: number): Vec3 {
   const row = Math.floor(i / RACKS_PER_ROW)
   const col = i % RACKS_PER_ROW
-  return [-col * RACK_PITCH_X, 0, -row * ROW_PITCH_Z]
+  return [-col * RACK_PITCH, 0, -row * ROW_PITCH_Z]
 }
 
 /** Bounds of every rack in the layout, padded so the dimension labels on the
@@ -206,7 +207,7 @@ export function getLayoutBounds(racks: number): { min: Vec3; max: Vec3 } {
   const [w, h, d] = RACK_SIZE
   const pad = 0.25
   return {
-    min: [-(cols - 1) * RACK_PITCH_X - w / 2, 0, -(rows - 1) * ROW_PITCH_Z - d / 2],
+    min: [-(cols - 1) * RACK_PITCH - w / 2, 0, -(rows - 1) * ROW_PITCH_Z - d / 2],
     max: [w / 2 + pad, RACK_CENTER[1] + h / 2, d / 2 + pad],
   }
 }
