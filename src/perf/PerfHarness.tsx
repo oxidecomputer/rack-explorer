@@ -12,9 +12,10 @@
 import { useFrame, useThree } from '@react-three/fiber'
 import type { CameraControls } from '@react-three/drei'
 import { useEffect, useRef } from 'react'
+import { GPUTimer } from 'three/webgpu'
 
 import { selectedId, showcaseMode } from '../atoms'
-import { GPUTimer } from './gpuTimer'
+import { isWebGLBackend, useRenderer } from '../render/renderer'
 import {
   downloadJson,
   initMetrics,
@@ -61,11 +62,14 @@ export function PerfHarness({
   cameraControlsRef: React.RefObject<CameraControls | null>
   flags: PerfFlags
 }) {
-  const gl = useThree((s) => s.gl)
+  const gl = useRenderer()
   const scene = useThree((s) => s.scene)
   const invalidate = useThree((s) => s.invalidate)
 
   const timerRef = useRef<GPUTimer | null>(null)
+  const timingRef = useRef(false)
+  /** GPU ms per frame of the current scenario, as they resolve. */
+  const gpuTimesRef = useRef<number[]>([])
   const cpuStartRef = useRef(0)
   const lastFrameStartRef = useRef<number | null>(null)
   const frameIdxRef = useRef(0)
@@ -83,11 +87,9 @@ export function PerfHarness({
   // Lazy-init GPU timer once the renderer exists.
   useEffect(() => {
     if (!gl) return
-    const rawGl = gl.getContext() as WebGL2RenderingContext
-    timerRef.current = new GPUTimer(rawGl)
+    timerRef.current = new GPUTimer(gl)
     gl.info.autoReset = false
     return () => {
-      timerRef.current?.dispose()
       timerRef.current = null
       gl.info.autoReset = true
     }
@@ -138,11 +140,8 @@ export function PerfHarness({
     const state = runRef.current
     const name = flags.scenarios[state.scenarioIdx]
     const samples = state.samples
-    const gpuTimes = timerRef.current?.getAllResolved() ?? []
-    timerRef.current?.dispose()
-    // Rebuild for next scenario.
-    const rawGl = gl.getContext() as WebGL2RenderingContext
-    timerRef.current = new GPUTimer(rawGl)
+    const gpuTimes = gpuTimesRef.current
+    gpuTimesRef.current = []
 
     const frameMsArr = samples.map((s) => s.frameMs).filter((v) => Number.isFinite(v))
     const cpuMsArr = samples.map((s) => s.cpuMs).filter((v) => Number.isFinite(v))
@@ -163,7 +162,6 @@ export function PerfHarness({
         msaa: flags.msaaOverride,
         instancing: flags.instancing,
         perforations: flags.perforations,
-        canvasAA: flags.canvasAA,
       },
       framesMeasured: samples.length,
       frameMs: summarize(frameMsArr),
@@ -171,7 +169,7 @@ export function PerfHarness({
       gpuMs: gpuTimes.length > 0 ? summarize(gpuTimes) : null,
       avgCalls,
       avgTriangles: avgTris,
-      programs: gl.info.programs?.length ?? 0,
+      programs: gl.info.memory.programs,
       memory: {
         geometries: gl.info.memory.geometries,
         textures: gl.info.memory.textures,
@@ -182,14 +180,12 @@ export function PerfHarness({
   }
 
   function finishAll() {
-    const gpuInfo = readGpuInfo(gl.getContext() as WebGL2RenderingContext)
     const report: PerfReport = {
       flags,
       userAgent: navigator.userAgent,
       gpu: {
-        vendor: gpuInfo.vendor,
-        renderer: gpuInfo.renderer,
-        gpuTimerSupported: !!timerRef.current?.supported,
+        backend: isWebGLBackend(gl) ? 'webgl' : 'webgpu',
+        gpuTimerSupported: runRef.current.results.some((r) => r.gpuMs !== null),
       },
       init: { ...initMetrics },
       scenarios: runRef.current.results,
@@ -218,7 +214,10 @@ export function PerfHarness({
     const now = performance.now()
     cpuStartRef.current = now
     gl.info.reset()
-    timerRef.current?.begin()
+    if (timerRef.current && !timingRef.current) {
+      timerRef.current.begin()
+      timingRef.current = true
+    }
 
     // Force continuous rendering — many scenarios need demand-mode frames.
     invalidate()
@@ -236,8 +235,7 @@ export function PerfHarness({
     }
   }, -Infinity)
 
-  // Run AFTER the R3F render (and EffectComposer pass, which sits at priority 1
-  // in react-three/postprocessing) to capture the full frame cost.
+  // Run AFTER the R3F render (PostProcessing, at priority 1) to capture the full frame cost.
   useFrame(() => {
     if (
       !flags.enabled ||
@@ -246,8 +244,13 @@ export function PerfHarness({
     ) {
       return
     }
-    timerRef.current?.end()
-    timerRef.current?.poll()
+    if (timerRef.current && timingRef.current) {
+      const times = gpuTimesRef.current
+      timingRef.current = false
+      void timerRef.current.end().then((timing) => {
+        if (timing) times.push(timing.delta)
+      })
+    }
 
     const now = performance.now()
     const cpuMs = now - cpuStartRef.current
@@ -259,9 +262,9 @@ export function PerfHarness({
     const sample: FrameSample = {
       frameMs,
       cpuMs,
-      calls: info.calls,
+      calls: info.drawCalls,
       triangles: info.triangles,
-      programs: gl.info.programs?.length ?? 0,
+      programs: gl.info.memory.programs,
     }
 
     const state = runRef.current
@@ -286,7 +289,7 @@ export function PerfHarness({
           frame: state.samples.length,
           geometries: gl.info.memory.geometries,
           textures: gl.info.memory.textures,
-          programs: gl.info.programs?.length ?? 0,
+          programs: gl.info.memory.programs,
           heapUsedMB: readHeapMB(),
         })
       }
@@ -296,7 +299,7 @@ export function PerfHarness({
           frame: state.samples.length,
           geometries: gl.info.memory.geometries,
           textures: gl.info.memory.textures,
-          programs: gl.info.programs?.length ?? 0,
+          programs: gl.info.memory.programs,
           heapUsedMB: readHeapMB(),
         })
         state.results.push(finishScenario())
@@ -319,16 +322,4 @@ export function PerfHarness({
   }, [flags.enabled, scene])
 
   return null
-}
-
-function readGpuInfo(gl: WebGL2RenderingContext | WebGLRenderingContext): {
-  vendor: string | null
-  renderer: string | null
-} {
-  const ext = gl.getExtension('WEBGL_debug_renderer_info')
-  if (!ext) return { vendor: null, renderer: null }
-  return {
-    vendor: gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) as string,
-    renderer: gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) as string,
-  }
 }

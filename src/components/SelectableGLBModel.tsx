@@ -6,7 +6,7 @@
  * Copyright Oxide Computer Company
  */
 
-import { useLoader, useThree, type Vector3 } from '@react-three/fiber'
+import { useLoader, type Vector3 } from '@react-three/fiber'
 import { computed } from '@tldraw/state'
 import { useValue } from '@tldraw/state-react'
 import { memo, useEffect, useMemo } from 'react'
@@ -17,6 +17,7 @@ import { lowTierRendering, outlineId, selectedId } from '../atoms'
 import { dracoLoader } from '../loaders'
 import { downgradeMaterials } from '../perf/materialDowngrade'
 import { ensureBoundsTree } from '../perf/raycasting'
+import { useRenderer } from '../render/renderer'
 import { useSelectionOffset } from '../useSelectionOffset'
 import { ModifiedSelect } from './Selection'
 import { applyExternalTextures, rewritePerforations } from './textureApply'
@@ -43,7 +44,7 @@ export const SelectableGLBModel = memo(function SelectableGLBModel({
   const gltf = useLoader(GLTFLoader, path, (loader) => {
     loader.setDRACOLoader(dracoLoader)
   })
-  const gl = useThree((s) => s.gl)
+  const gl = useRenderer()
   ensureBoundsTree(gltf.scene)
   const lowTier = useValue(lowTierRendering)
 

@@ -23,7 +23,7 @@ export const Card = ({
   return (
     <div
       ref={frostRef}
-      // Frosted by PanelBlurEffect in WebGL, not CSS backdrop-filter, which
+      // Frosted by FramePipeline on the GPU, not CSS backdrop-filter, which
       // makes the browser re-composite the canvas every frame.
       className={clsx(
         'flex min-h-0 w-64 flex-1 flex-col overflow-hidden rounded-md select-none',

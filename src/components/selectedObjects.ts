@@ -12,6 +12,6 @@ import type * as THREE from 'three'
 export const NO_SELECTION: THREE.Object3D[] = []
 
 /** Meshes currently selected for the outline effect. Provided by
- *  ModifiedSelection, read by PostProcessing and handed to <Outline selection>. */
+ *  ModifiedSelection, read by PostProcessing and handed to FramePipeline. */
 export const SelectedObjectsContext =
   /* @__PURE__ */ createContext<THREE.Object3D[]>(NO_SELECTION)

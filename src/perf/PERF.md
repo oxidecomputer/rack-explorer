@@ -3,6 +3,9 @@
 URL-flag-driven performance harness that runs scripted scenarios inside the R3F canvas and
 emits a JSON report. Inert unless `?perf=` is set — no runtime cost in production.
 
+The app renders with three's `WebGPURenderer`; most results below were measured on the
+earlier WebGL renderer. See _WebGPU port_ for current numbers.
+
 ## Running
 
 Append flags to any URL:
@@ -35,33 +38,32 @@ DevTools poking. `download=1` also saves `perf-<timestamp>.json`.
 | `dpr=<n>`             | Override devicePixelRatio (e.g. `1`, `2`, `4`). Bypasses GPU-tier config.                                                    |
 | `canvas=<px>`         | Pin canvas to a fixed square size.                                                                                           |
 | `post=<mode>`         | `none`, `outline`, `ao`, `outline+ao`. Isolates post-processing passes.                                                      |
-| `msaa=<n>`            | Force EffectComposer MSAA samples (`0`, `2`, `4`, `8`), bypassing the probe. For sample-count ablation.                      |
+| `msaa=<n>`            | Force MSAA samples (`0` or `4`; WebGL2 also `2`, `8`), bypassing the probe. For sample-count ablation.                       |
 | `instancing=<mode>`   | `instanced` (default) or `cloned` — unrolls instances into individual meshes.                                                |
 | `perforations=<mode>` | `on` (default) or `off` — strips alpha-tested perforation GLBs (sled / switch / power-shelf) to isolate their fillrate cost. |
-| `canvasaa=<mode>`     | `off` (default) or `on` — restores the canvas's own MSAA + depth buffer alongside the composer's.                            |
+| `backend=webgl`       | Draw with the WebGL2 fallback even where WebGPU is available.                                                                |
 
 ## How it measures
 
-- **GPU time:** `EXT_disjoint_timer_query_webgl2` wrapped in `GPUTimer`. Chrome/Edge only;
-  Firefox/Safari report `gpuMs: null`.
-- **CPU time:** `performance.now()` delta between a `useFrame(-Infinity)` (before R3F
-  render) and a `useFrame(+Infinity)` (after EffectComposer's priority-1 pass). Covers the
-  full R3F render including post.
+- **GPU time:** three's `GPUTimer`: timestamp queries on WebGPU,
+  `EXT_disjoint_timer_query_webgl2` on WebGL2. `gpuMs: null` where the browser has neither.
+  The report's `backend` field says which one ran; don't compare GPU times across the two
+  without a second method.
+- **CPU time:** `performance.now()` delta between a `useFrame(-Infinity)` and a
+  `useFrame(+Infinity)` (after `PostProcessing` at priority 1). Covers the whole frame.
 - **Frame time:** Wall-clock delta between successive priority-`+Infinity` callbacks.
   V-syncs to 60Hz in most browsers — use `gpuMs`/`cpuMs` for real signal.
-- **Memory:** `gl.info.{memory,programs}` for geometry/texture/shader counts;
+- **Memory:** `gl.info.memory` for geometry/texture/shader counts;
   `performance.memory.usedJSHeapSize` for JS heap (Chrome-only). Snapshots taken at start,
   end, and every 60 frames — flat lines mean no leak.
-- **Draw calls / triangles:** `gl.info.render.{calls,triangles}` with
+- **Draw calls / triangles:** `gl.info.render.{drawCalls,triangles}` with
   `gl.info.autoReset = false`.
 
 ### R3F gotchas baked into the harness
 
-The `useFrame(-Infinity)` + `useFrame(+Infinity)` pattern disables R3F's auto-render (any
-non-zero-priority frame subscriber does). This is fine in normal operation because
-`EffectComposer` runs at priority 1 and does its own `gl.render`. But with `post=none`
-there's no composer — so the harness mounts a `ManualRenderer` that explicitly calls
-`gl.render(scene, camera)` at priority 0 to keep things rendering.
+Any non-zero-priority frame subscriber disables R3F's auto-render. `PostProcessing` runs at
+priority 1 and always draws the frame; `post=none` turns its effects off rather than
+unmounting it.
 
 The `FirstRenderMarker` is gated behind `perfFlags.enabled` — without it, the production
 build pays zero per-frame cost for the harness.
@@ -71,10 +73,9 @@ build pays zero per-frame cost for the harness.
 - `parsePerfFlags()` runs once at module load (reads `location.search`).
 - `markInit(...)` fires three times at startup (gpuTier start/end, canvas created). Each
   writes a single field.
-- `PerfHarness`, `ManualRenderer`, `FirstRenderMarker` — none mounted.
+- `PerfHarness`, `FirstRenderMarker` — none mounted.
 - `frameloop` stays `demand`; no forced continuous rendering.
-- `PerfHarness.tsx` and `gpuTimer.ts` code-split into a ~5kB chunk that never loads without
-  `?perf=`.
+- `PerfHarness.tsx` code-splits into its own small chunk that never loads without `?perf=`.
 
 Bundle footprint when `?perf=` is absent: ~3kB for `harness.ts` (flag parser + types +
 metric scaffolding). The `PerfHarness` chunk does not load.
@@ -666,6 +667,37 @@ runs; WebGL: `?perf=idle-rack`, mean of 3 runs). CSS blur = `884c7e3`, no blur =
 
 ---
 
+## WebGPU port (three r188 `WebGPURenderer`)
+
+The app moved from `WebGLRenderer` + `@react-three/postprocessing` (N8AO, `Outline`,
+`PanelBlurEffect`) + `@three.ez/instanced-mesh` to three's `WebGPURenderer` and our own
+`FramePipeline`. **Sections above this one describe the WebGL app**; their findings about
+the models still hold, but the file and flag names may be gone.
+
+Method: the rAF loop is replaced so 30 frames run back to back, then wait for the GPU.
+Milliseconds per completed frame, headless Chrome, M4 Max, `dpr=2`. Before = `d355066`.
+
+| Scenario        | WebGL, no MSAA (shipped) | WebGL, 4× MSAA | WebGPU, 4× MSAA |
+| --------------- | ------------------------ | -------------- | --------------- |
+| orbit-stress    | 1.47                     | 3.03           | 0.83–0.88       |
+| drilled-sled    | 1.33                     | 2.89           | 0.76            |
+| rapid-selection | 1.64                     | 3.49           | 0.91            |
+
+The WebGL2 fallback, orbit-stress: 1.70 with 4× MSAA, 0.89 with none.
+
+- **MSAA was never on.** `probeMaxSamples` checked a half-float buffer without enabling
+  `EXT_color_buffer_float`, so it always returned 0. Fixed, so the WebGL2 fallback now gets
+  4× too. That costs it slightly more than the shipped no-MSAA frame (1.70 vs 1.47).
+- **Per-instance frustum culling** is ours now (`updateBatch` in `InstancedGLBModel.tsx`):
+  visible instances are packed to the front of each `InstancedMesh`. rapid-selection draws
+  ~400k triangles against 737k for the whole rack.
+- **Brightness.** r188 changed indirect lighting; metals render slightly brighter than r184
+  (mean +0.7 to +2 out of 255).
+- **TSL trap.** An `If()` inside the `Fn` that feeds `outputStruct` is dropped without an
+  error. Compute those values with `select` or plain expressions.
+- JS download (brotli) 450kB → 437kB, plus a separate 64kB blue-noise texture.
+- Measured on one Apple GPU in Chrome only.
+
 # Priority of follow-ups
 
 1. ~~**Confirm outline-blur hypothesis**~~ — no longer reproduces. In the Nov 2026 runs
@@ -678,3 +710,6 @@ runs; WebGL: `?perf=idle-rack`, mean of 3 runs). CSS blur = `884c7e3`, no blur =
 4. **Do not** merge instanced geometry back into monolithic meshes — the cloned ablation
    proves instancing saves ~3ms on the low-tier path.
 5. **Clean the kiosk precache** (see _Not done yet_ above).
+6. **Test the WebGPU port beyond Chrome on Apple Silicon:** Safari, Firefox, phones, the
+   kiosk iPad and slower GPUs. If the WebGL2 fallback struggles anywhere, lower its MSAA
+   first: it is about half the frame.

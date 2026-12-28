@@ -61,9 +61,9 @@ export function probeMaxBufferSize(): number | null {
  *  MAX_RENDERBUFFER_SIZE only bounds the edge, but a multisampled renderbuffer
  *  must also fit `w × h × samples × bytesPerPixel` in one allocation — on large
  *  displays at high DPR this overflows ANGLE/Metal's per-resource limit, leaving
- *  EffectComposer a zero-size framebuffer → black scene. Not predictable from any
+ *  a zero-size framebuffer → black scene. Not predictable from any
  *  GL param, so we try each count against an off-screen RGBA16F FBO (matching
- *  EffectComposer's HalfFloat buffers) and take the first that's COMPLETE.
+ *  the scene target) and take the first that's COMPLETE.
  *  Capped at 4× — 8× is visually indistinguishable but doubles the allocation. */
 export function probeMaxSamples(width: number, height: number): number {
   if (typeof document === 'undefined') return 0
@@ -73,6 +73,8 @@ export function probeMaxSamples(width: number, height: number): number {
     const canvas = document.createElement('canvas')
     gl = canvas.getContext('webgl2') as WebGL2RenderingContext | null
     if (!gl) return 0
+    // RGBA16F isn't renderable, and every count below fails, without this.
+    if (!gl.getExtension('EXT_color_buffer_float')) return 0
     const maxSamples = gl.getParameter(gl.MAX_SAMPLES) as number
     const fb = gl.createFramebuffer()
     gl.bindFramebuffer(gl.FRAMEBUFFER, fb)

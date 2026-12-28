@@ -7,6 +7,7 @@
  */
 
 import * as THREE from 'three'
+import type { WebGPURenderer } from 'three/webgpu'
 
 const textureLoader = new THREE.TextureLoader()
 
@@ -79,11 +80,11 @@ SHARED_PERF_MATERIAL.name = 'SharedPerforations'
 
 let perfAlphaPath: string | null = null
 
-function ensurePerfAlpha(path: string, gl: THREE.WebGLRenderer | null): void {
+function ensurePerfAlpha(path: string, gl: WebGPURenderer | null): void {
   if (perfAlphaPath !== null) return
   perfAlphaPath = path
   acquireTexture(path, true).then((tex) => {
-    if (gl) tex.anisotropy = Math.min(8, gl.capabilities.getMaxAnisotropy())
+    if (gl) tex.anisotropy = Math.min(8, gl.getMaxAnisotropy())
     SHARED_PERF_MATERIAL.alphaMap = tex
     SHARED_PERF_MATERIAL.needsUpdate = true
   })
@@ -112,7 +113,7 @@ const PBR_TEX_SLOTS = [
 export function rewritePerforations(
   scene: THREE.Object3D,
   textures: Record<string, string> | undefined,
-  gl: THREE.WebGLRenderer | null,
+  gl: WebGPURenderer | null,
 ): void {
   if (!textures || rewrittenScenes.has(scene)) return
   let alphaPath: string | null = null

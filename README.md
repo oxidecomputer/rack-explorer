@@ -107,7 +107,8 @@ Things to know:
 ## Stack
 
 - React 19 + Vite
-- React Three Fiber / Three.js (with DRACO-compressed glTF)
+- React Three Fiber / Three.js `WebGPURenderer`, falling back to WebGL2 (with
+  DRACO-compressed glTF)
 - `@tldraw/state` for reactive state
 - Tailwind CSS 4 + [Oxide Design System](https://github.com/oxidecomputer/design-system)
 - Motion (Framer Motion) for animations
@@ -115,6 +116,8 @@ Things to know:
 ## Structure
 
 - `src/Scene.tsx` — 3D scene, camera, selection, instanced rendering
+- `src/render/` — renderer setup and the per-frame pipeline (ambient occlusion, outline,
+  frosted panels)
 - `src/data/componentTree.ts` — hardware hierarchy (rack → sleds → components)
 - `src/data/guidedTours.ts` — tour definitions
 - `src/data/specifications.ts` — hardware specs shown in the side panel

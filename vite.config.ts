@@ -70,6 +70,15 @@ function precachePlugin(): Plugin {
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
   return {
+    resolve: {
+      // One build of three instead of two; see that file.
+      alias: [
+        {
+          find: /^three$/,
+          replacement: resolve(import.meta.dirname, 'src/render/three.ts'),
+        },
+      ],
+    },
     plugins: [
       react(),
       tailwindcss(),
