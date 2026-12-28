@@ -128,7 +128,7 @@ export const componentTree: ComponentNode = {
         },
         {
           path: './models/cosmo/lod1/perforations.glb',
-          textures: { Perforations: './models/perforations.png' },
+          textures: { Perforations: './models/perforations.webp' },
           showModelInChildView: true,
         },
       ],
@@ -139,7 +139,7 @@ export const componentTree: ComponentNode = {
           waypoint: { direction: [1.5, 1, 1.5], target: [0, 0, 0] },
           model: {
             path: './models/cosmo/lod1/interior.glb',
-            textures: { PCB_Texture: './models/cosmo/pcb.png' },
+            textures: { PCB_Texture: './models/cosmo/pcb.webp' },
           },
           children: [
             {
@@ -233,7 +233,7 @@ export const componentTree: ComponentNode = {
         },
         {
           path: './models/sidecar/lod1/perforations.glb',
-          textures: { Perforations: './models/perforations.png' },
+          textures: { Perforations: './models/perforations.webp' },
           showModelInChildView: true,
         },
       ],
@@ -260,7 +260,7 @@ export const componentTree: ComponentNode = {
         { path: './models/power-shelf/lod1/shelf.glb' },
         {
           path: './models/power-shelf/lod1/perforations.glb',
-          textures: { Perforations: './models/perforations.png' },
+          textures: { Perforations: './models/perforations.webp' },
         },
       ],
     },

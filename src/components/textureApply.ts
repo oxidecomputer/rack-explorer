@@ -9,8 +9,6 @@
 import * as THREE from 'three'
 import type { WebGPURenderer } from 'three/webgpu'
 
-const textureLoader = new THREE.TextureLoader()
-
 // Material names matching this regex are treated as perforation/cutout masks
 // (alpha-tested). Lets the same `textures` map handle both color textures
 // (e.g. PCB silkscreen) and perforations without a schema change.
@@ -24,44 +22,40 @@ function isTexturable(mat: THREE.Material): mat is TexturableMaterial {
   )
 }
 
-// Path-keyed cache so a texture referenced by multiple components yields a
-// single Texture and one GPU upload. Refcounted so VRAM is freed when every
-// consumer unmounts. Assumes a given URL is always used the same way (alpha
-// vs color) — true for this project's textures.
-type CacheEntry = { promise: Promise<THREE.Texture>; refCount: number }
-const textureCache = new Map<string, CacheEntry>()
+// Decodes off the main thread; an <img> would decode during the first GPU upload.
+const bitmapLoader = new THREE.ImageBitmapLoader()
+bitmapLoader.setOptions({ premultiplyAlpha: 'none', colorSpaceConversion: 'none' })
 
-function acquireTexture(path: string, isAlpha: boolean): Promise<THREE.Texture> {
+// Path-keyed, so a texture used by several components is loaded and uploaded once.
+// Never freed: there are two, and uploading them again on every visit drops frames.
+// Assumes a given URL is always used the same way (alpha vs color).
+const textureCache = new Map<string, Promise<THREE.Texture>>()
+
+function loadTexture(path: string, isAlpha: boolean): Promise<THREE.Texture> {
   const existing = textureCache.get(path)
-  if (existing) {
-    existing.refCount++
-    return existing.promise
-  }
-  const promise = new Promise<THREE.Texture>((resolve, reject) => {
-    textureLoader.load(
-      path,
-      (tex) => {
-        tex.flipY = false
-        tex.colorSpace = isAlpha ? THREE.NoColorSpace : THREE.SRGBColorSpace
-        resolve(tex)
-      },
-      undefined,
-      reject,
-    )
+  if (existing) return existing
+  const promise = bitmapLoader.loadAsync(path).then((image) => {
+    const tex = new THREE.Texture(image)
+    tex.flipY = false
+    tex.colorSpace = isAlpha ? THREE.NoColorSpace : THREE.SRGBColorSpace
+    // The mask is grey, so one channel holds all of it.
+    if (isAlpha) tex.format = THREE.RedFormat
+    tex.needsUpdate = true
+    return tex
   })
-  textureCache.set(path, { promise, refCount: 1 })
+  textureCache.set(path, promise)
+  // Let a later visit try again.
+  promise.catch(() => textureCache.delete(path))
   return promise
 }
 
-function releaseTexture(path: string) {
-  const entry = textureCache.get(path)
-  if (!entry) return
-  entry.refCount--
-  if (entry.refCount === 0) {
-    textureCache.delete(path)
-    entry.promise.then((tex) => tex.dispose()).catch(() => {})
-  }
-}
+/** Loads a model's external textures ahead of use. */
+export const preloadTextures = (textures: Record<string, string>) =>
+  Promise.all(
+    Object.entries(textures).map(([name, path]) =>
+      loadTexture(path, ALPHA_MATERIAL.test(name)),
+    ),
+  )
 
 // Single shared material used by every perforation mesh in the rack. Replaces
 // each GLB's per-mesh perforation material so we get:
@@ -83,7 +77,7 @@ let perfAlphaPath: string | null = null
 function ensurePerfAlpha(path: string, gl: WebGPURenderer | null): void {
   if (perfAlphaPath !== null) return
   perfAlphaPath = path
-  acquireTexture(path, true).then((tex) => {
+  void loadTexture(path, true).then((tex) => {
     if (gl) tex.anisotropy = Math.min(8, gl.getMaxAnisotropy())
     SHARED_PERF_MATERIAL.alphaMap = tex
     SHARED_PERF_MATERIAL.needsUpdate = true
@@ -158,29 +152,20 @@ export function rewritePerforations(
  * Loads each non-alpha texture and applies it to materials whose `name`
  * matches the key. Alpha entries are owned by SHARED_PERF_MATERIAL and
  * skipped here — call `rewritePerforations` to set those up.
- *
- * Returns a disposer that releases the shared texture refs.
  */
 export function applyExternalTextures(
   textures: Record<string, string>,
   collectMaterials: () => THREE.Material[],
-): () => void {
-  const acquired: string[] = []
-
+): void {
   for (const [materialName, texturePath] of Object.entries(textures)) {
     if (ALPHA_MATERIAL.test(materialName)) continue
 
-    acquired.push(texturePath)
-    acquireTexture(texturePath, false).then((tex) => {
+    void loadTexture(texturePath, false).then((tex) => {
       for (const mat of collectMaterials()) {
-        if (mat.name !== materialName || !isTexturable(mat)) continue
+        if (mat.name !== materialName || !isTexturable(mat) || mat.map === tex) continue
         mat.map = tex
         mat.needsUpdate = true
       }
     })
-  }
-
-  return () => {
-    for (const path of acquired) releaseTexture(path)
   }
 }

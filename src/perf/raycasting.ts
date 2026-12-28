@@ -9,6 +9,8 @@
 import * as THREE from 'three'
 import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from 'three-mesh-bvh'
 
+import { onIdle } from '../onIdle'
+
 // Patch Three.js prototypes once at module load. Geometries with a `boundsTree`
 // will use BVH-accelerated raycasting (O(log N) vs O(N)). Meshes whose
 // geometries have no `boundsTree` fall back to default behavior — so this is
@@ -30,32 +32,38 @@ const BUILT_KEY = '__rackExplorerBvhBuilt'
 
 const scheduled = new WeakSet<THREE.Object3D>()
 
+const queue: THREE.BufferGeometry[] = []
+let running = false
+
 /** Schedule a BVH build for every Mesh geometry under `root`, in idle time.
  *  Idempotent — safe to call during render from every component that shares
  *  the same cached GLTF scene. Raycasts only happen on click, and
  *  acceleratedRaycast falls back to the standard per-triangle path for any
- *  geometry without a BVH yet, so deferring is safe — it just keeps the
- *  build (tens of ms for the larger interiors) off the drill-in frame. */
+ *  geometry without a BVH yet, so deferring is safe. Built one geometry at a
+ *  time, because a whole interior takes tens of ms. */
 export function ensureBoundsTree(root: THREE.Object3D): void {
   if (scheduled.has(root)) return
   scheduled.add(root)
-  const run = () => buildBoundsTrees(root)
-  if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
-    window.requestIdleCallback(run, { timeout: 2000 })
-  } else {
-    setTimeout(run, 200)
+  root.traverse((child) => {
+    if (child instanceof THREE.Mesh) queue.push(child.geometry)
+  })
+  if (!running && queue.length > 0) {
+    running = true
+    onIdle(buildNext)
   }
 }
 
-function buildBoundsTrees(root: THREE.Object3D): void {
-  root.traverse((child) => {
-    if (!(child instanceof THREE.Mesh)) return
-    const geom = child.geometry as THREE.BufferGeometry & {
+function buildNext(): void {
+  const start = performance.now()
+  while (queue.length > 0 && performance.now() - start < 2) {
+    const geom = queue.shift() as THREE.BufferGeometry & {
       [BUILT_KEY]?: true
       computeBoundsTree?: typeof computeBoundsTree
     }
-    if (!geom || geom[BUILT_KEY] || !geom.computeBoundsTree) return
+    if (geom[BUILT_KEY] || !geom.computeBoundsTree) continue
     geom.computeBoundsTree()
     geom[BUILT_KEY] = true
-  })
+  }
+  running = queue.length > 0
+  if (running) onIdle(buildNext)
 }

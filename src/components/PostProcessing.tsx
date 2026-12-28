@@ -25,12 +25,14 @@ export function PostProcessing({
   enableOutline = true,
   panelBlurQuality = 'high',
   multisampling = 0,
+  pipelineRef,
 }: {
   aoQuality: AOQuality
   enableOutline?: boolean
   /** Resolution of the frosted-panel blur (see canvasBlur.ts). */
   panelBlurQuality?: 'high' | 'low' | 'off'
   multisampling?: number
+  pipelineRef?: React.RefObject<FramePipeline | null>
 }) {
   const renderer = useRenderer()
   const invalidate = useThree((s) => s.invalidate)
@@ -48,6 +50,7 @@ export function PostProcessing({
   )
 
   useEffect(() => {
+    if (pipelineRef) pipelineRef.current = pipeline
     setBlurCanvas(renderer.domElement)
     pipeline.setBackground(getComputedStyle(document.body).backgroundColor)
     panelBlurActive.set(panelBlurQuality !== 'off')
@@ -58,9 +61,10 @@ export function PostProcessing({
       unsubscribe()
       panelBlurActive.set(false)
       setBlurCanvas(null)
+      if (pipelineRef) pipelineRef.current = null
       pipeline.dispose()
     }
-  }, [pipeline, renderer, invalidate, panelBlurQuality])
+  }, [pipeline, renderer, invalidate, panelBlurQuality, pipelineRef])
 
   useFrame(({ scene, camera, size }) => {
     pipeline.render(

@@ -698,6 +698,46 @@ The WebGL2 fallback, orbit-stress: 1.70 with 4× MSAA, 0.89 with none.
 - JS download (brotli) 450kB → 437kB, plus a separate 64kB blue-noise texture.
 - Measured on one Apple GPU in Chrome only.
 
+## Dropped frames when switching views
+
+Jumping between the rack, a sled and its interior used to unmount one view and mount the
+other, rebuilding GPU buffers, materials and textures inside one or two frames.
+
+Longest frame per jump (ms), 4× CPU throttling, 60Hz headless Chrome, M4 Max, two runs.
+Before = `b5c28e7`:
+
+| Jump                         | Before | After |
+| ---------------------------- | ------ | ----- |
+| Rack → sled (first / repeat) | 26–31  | 25    |
+| Sled → inside (first)        | 48–60  | 24–25 |
+| Sled → inside (repeat)       | 57–58  | 24–26 |
+| Inside → rack                | 38–43  | 25    |
+| Switch → inside              | 75–77  | 25    |
+| Buffers created per jump     | 41–366 | 0     |
+| Pipelines created per jump   | 0–5    | 0     |
+
+Values around 25 are timer jitter, not dropped frames. Steady-state frame time is unchanged.
+
+- **Views are hidden, not unmounted.** Hidden models skip culling, outlines and raycasts.
+- **Interiors are warmed up in idle time**: mounted hidden one at a time, then
+  `FramePipeline.prepare` uploads and compiles them in slices. No long frames added during
+  load at 4× throttling. If a visitor drills in first, it works as before.
+- **Two `compileAsync` traps (r188).** It takes `depth` from the renderer rather than the
+  render target, so its pipelines never matched ours until we set it for the call. And it
+  breaks with an override material, so the outline mask is warmed with small real draws.
+- **Textures** load with `ImageBitmapLoader`, which decodes off the main thread, and stay on
+  the GPU. The 2048×1024 board texture cost ~9ms on every visit. Files are now lossless WebP
+  (pixel-identical): 201kB → 74kB. The perforation mask uses one channel instead of four.
+  Skipped: GPU compression (KTX2), which would blur the board's hard-edged artwork and need
+  a transcoder download to save ~8MB.
+- **Clicks.** Instanced meshes cloned their geometry before its BVH was built, so every
+  click tested every triangle of each instance hit. They share the original now. BVHs are
+  built one geometry at a time.
+- **Camera moves start one frame late**, so a slow first frame happens with the camera still
+  instead of making it skip ahead.
+- **Cost:** ~10MB more GPU texture memory before the first sled visit. Peak buffer memory
+  went down (6.6 → 4.9MB) because geometry is no longer duplicated.
+
 # Priority of follow-ups
 
 1. ~~**Confirm outline-blur hypothesis**~~ — no longer reproduces. In the Nov 2026 runs

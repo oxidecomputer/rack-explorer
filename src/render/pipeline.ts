@@ -189,6 +189,8 @@ export class FramePipeline {
   ]
 
   private readonly maskScene = new THREE.Scene()
+  private readonly prepared = new WeakSet<THREE.Object3D>()
+  private disposed = false
   private readonly passes: Record<
     'downsample' | 'ao' | 'denoiseA' | 'denoiseB' | 'edges' | 'down' | 'x' | 'y' | 'final',
     THREE.QuadMesh
@@ -258,6 +260,68 @@ export class FramePipeline {
     this.viewSize.value.set(cssWidth, cssHeight)
     this.resize(x, y)
     this.draw(scene, camera, selected, null)
+  }
+
+  /** Builds pipelines and uploads geometry and textures for everything hidden in
+   *  `scene`, so it can be shown without dropping frames. Works in small slices
+   *  between frames. */
+  async prepare(scene: THREE.Scene, camera: THREE.PerspectiveCamera) {
+    const found: THREE.Object3D[] = []
+    const walk = (object: THREE.Object3D, parentHidden: boolean) => {
+      const hidden = parentHidden || !object.visible
+      const drawable = object instanceof THREE.Mesh || object instanceof THREE.Line
+      if (hidden && drawable && !this.prepared.has(object)) found.push(object)
+      for (const child of object.children) walk(child, hidden)
+    }
+    walk(scene, false)
+    if (found.length === 0) return
+    for (const object of found) this.prepared.add(object)
+
+    const { renderer } = this
+    scene.updateMatrixWorld()
+    /** Runs `draw` with `objects` as the only children of `list`, all in view. They're
+     *  borrowed, not reparented, so this has to be undone before the next frame. */
+    const borrow = <T>(list: THREE.Object3D, objects: THREE.Object3D[], draw: () => T) => {
+      const saved = objects.map((o) => [o.visible, o.frustumCulled] as const)
+      const children = list.children
+      for (const o of objects) {
+        o.visible = true
+        o.frustumCulled = false
+      }
+      list.children = objects
+      try {
+        return draw()
+      } finally {
+        renderer.setRenderTarget(null)
+        list.children = children
+        objects.forEach((o, i) => ([o.visible, o.frustumCulled] = saved[i]))
+      }
+    }
+
+    const list = new THREE.Group()
+    list.matrixWorldAutoUpdate = false
+    // compileAsync lists the objects before it returns its promise, then compiles them
+    // a few at a time.
+    await borrow(list, found, () => {
+      renderer.setRenderTarget(this.sceneTarget)
+      // r188 takes this from the renderer, not the target, and the canvas has none.
+      const { depth } = renderer
+      renderer.depth = true
+      const compiled = renderer.compileAsync(list, camera, scene)
+      renderer.depth = depth
+      return compiled
+    })
+    if (!this.options.outline) return
+    // compileAsync doesn't work with an override material: three copies settings to it
+    // from each object's own material as it goes. Draw for real, a few at a time.
+    const meshes = found.filter((o) => o.type === 'Mesh')
+    while (meshes.length > 0 && !this.disposed) {
+      await new Promise(requestAnimationFrame)
+      borrow(this.maskScene, meshes.splice(0, 4), () => {
+        renderer.setRenderTarget(this.mask)
+        renderer.render(this.maskScene, camera)
+      })
+    }
   }
 
   /** Draws a frame off-screen and reads it back as straight-alpha sRGB bytes. Rows
@@ -339,6 +403,7 @@ export class FramePipeline {
   }
 
   dispose() {
+    this.disposed = true
     for (const quad of Object.values(this.passes))
       (quad.material as THREE.Material).dispose()
     ;(this.maskScene.overrideMaterial as THREE.Material).dispose()

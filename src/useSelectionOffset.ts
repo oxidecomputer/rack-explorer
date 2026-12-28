@@ -20,13 +20,16 @@ import * as THREE from 'three'
  */
 const ZERO: [number, number, number] = [0, 0, 0]
 
+/** Every group this hook moves. The camera frames a component where it sits in the
+ *  rack, wherever its slide-out has got to. */
+export const slidingGroups = new WeakSet<THREE.Object3D>()
+
 export function useSelectionOffset(
   active: boolean,
   offset: [number, number, number] | undefined,
-  /** When true on first render, animPos is initialized at `offset` instead of
-   *  origin — used when a component mounts with a selection already in its
-   *  extended state (e.g. returning from a drilldown). */
-  startAtOffset = false,
+  /** Skip the animation and go straight to the target: for a group that's hidden,
+   *  or appears with its selection already made (e.g. after a drilldown). */
+  snap = false,
   /** Whenever this value changes after the first render, animPos snaps to
    *  origin (no lerp). Use it to force-reset position on a sled-to-sled
    *  switch so the new selection starts cleanly without retracting from
@@ -38,7 +41,7 @@ export function useSelectionOffset(
   const initRef = useRef(false)
   if (!initRef.current) {
     initRef.current = true
-    if (startAtOffset && offset) {
+    if (snap && active && offset) {
       animPos.current.set(offset[0], offset[1], offset[2])
     }
   }
@@ -51,6 +54,7 @@ export function useSelectionOffset(
 
   const setGroup = useCallback((node: THREE.Group | null) => {
     groupRef.current = node
+    if (node) slidingGroups.add(node)
     if (!node) animPos.current.set(0, 0, 0)
   }, [])
 
@@ -72,7 +76,7 @@ export function useSelectionOffset(
       }
       return
     }
-    const rate = reducedMotion ? 1 : 1 - Math.pow(0.001, delta)
+    const rate = snap || reducedMotion ? 1 : 1 - Math.pow(0.001, delta)
     pos.set(
       THREE.MathUtils.lerp(pos.x, target[0], rate),
       THREE.MathUtils.lerp(pos.y, target[1], rate),
