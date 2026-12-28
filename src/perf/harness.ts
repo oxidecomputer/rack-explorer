@@ -16,13 +16,11 @@
 //   ?dpr=<n>               — override DPR (e.g. 0.25, 0.5, 1, 2)
 //   ?canvas=<px|full>      — square canvas size (e.g. 256, 512, 1024) or full
 //   ?post=<mode>           — none | outline | outline+ao
-//   ?msaa=<n>              — force EffectComposer MSAA samples (0, 2, 4, 8),
-//                            bypassing the probe — for sample-count ablation
+//   ?msaa=<n>              — force MSAA samples (0 or 4; WebGPU has no others),
+//                            for ablation
 //   ?instancing=<mode>     — instanced (default) | cloned (for ablation)
 //   ?perforations=<mode>   — on (default) | off — strips alpha-tested perforation
 //                            geometry to measure its overdraw cost
-//   ?canvasaa=<mode>       — off (default) | on — `on` restores the canvas's own
-//                            MSAA + depth buffer alongside the composer's
 //   ?download=1            — auto-download results JSON when the run finishes
 
 export type ScenarioName =
@@ -43,7 +41,6 @@ export const ALL_SCENARIOS: ScenarioName[] = [
 export type PostMode = 'none' | 'outline' | 'ao' | 'outline+ao'
 export type InstancingMode = 'instanced' | 'cloned'
 export type PerforationsMode = 'on' | 'off'
-export type CanvasAAMode = 'off' | 'on'
 
 export interface PerfFlags {
   enabled: boolean
@@ -56,7 +53,6 @@ export interface PerfFlags {
   msaaOverride: number | null
   instancing: InstancingMode
   perforations: PerforationsMode
-  canvasAA: CanvasAAMode
   download: boolean
 }
 
@@ -108,8 +104,6 @@ export function parsePerfFlags(search: string = window.location.search): PerfFla
   const perforationsRaw = params.get('perforations')
   const perforations: PerforationsMode = perforationsRaw === 'off' ? 'off' : 'on'
 
-  const canvasAA: CanvasAAMode = params.get('canvasaa') === 'on' ? 'on' : 'off'
-
   const download = params.get('download') === '1'
 
   return {
@@ -123,7 +117,6 @@ export function parsePerfFlags(search: string = window.location.search): PerfFla
     msaaOverride,
     instancing,
     perforations,
-    canvasAA,
     download,
   }
 }
@@ -147,7 +140,7 @@ function clampInt(
 export interface FrameSample {
   frameMs: number // wall-clock between frame start callbacks
   cpuMs: number // time between priority=-∞ and priority=+∞ (covers R3F render)
-  calls: number // gl.info.render.calls
+  calls: number // gl.info.render.drawCalls
   triangles: number // gl.info.render.triangles
   programs: number
 }
@@ -169,7 +162,6 @@ export interface ScenarioResult {
     msaa: number | null
     instancing: InstancingMode
     perforations: PerforationsMode
-    canvasAA: CanvasAAMode
   }
   framesMeasured: number
   frameMs: { median: number; p95: number; p99: number; mean: number }
@@ -200,7 +192,7 @@ export interface InitMetrics {
 export interface PerfReport {
   flags: PerfFlags
   userAgent: string
-  gpu: { vendor: string | null; renderer: string | null; gpuTimerSupported: boolean }
+  gpu: { backend: 'webgpu' | 'webgl'; gpuTimerSupported: boolean }
   init: InitMetrics
   scenarios: ScenarioResult[]
   timestamp: string

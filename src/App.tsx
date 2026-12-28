@@ -179,7 +179,7 @@ function App() {
     specificationsOpen.set(!specsOpen)
   }
 
-  // Panels over the canvas frosted by PanelBlurEffect (see canvasBlur.ts).
+  // Panels over the canvas frosted by FramePipeline (see canvasBlur.ts).
   const [timelineFrostRef, frosted] = useFrostedPanel<HTMLDivElement>()
   const [contactFrostRef] = useFrostedPanel<HTMLElement>()
 

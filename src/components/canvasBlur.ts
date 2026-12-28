@@ -11,12 +11,12 @@ import { useCallback } from 'react'
 
 import { panelBlurActive } from '../atoms'
 
-// Frosted panels without CSS backdrop-filter. A backdrop-filter over the WebGL
+// Frosted panels without CSS backdrop-filter. A backdrop-filter over the
 // canvas makes the browser re-composite and re-blur everything behind each
 // panel on every frame the scene redraws (~2.6ms GPU at 2x DPR on an M4 Max,
 // more than the scene itself). Instead, panels register here, and
-// PanelBlurEffect blurs the rendered frame inside their rects as part of the
-// post-processing pass it already runs. The panels keep their translucent tint.
+// FramePipeline (src/render/pipeline.ts) blurs the rendered frame inside their
+// rects as it composites. The panels keep their translucent tint.
 //
 // Regions are measured from the DOM only when something may have moved (a
 // style/class/childList mutation, a resize), and the canvas is asked to
@@ -25,7 +25,7 @@ import { panelBlurActive } from '../atoms'
 export const MAX_BLUR_REGIONS = 8
 
 /** Latest measured regions, in CSS px relative to the canvas, y up (GL
- *  convention). Read by PanelBlurEffect each frame. */
+ *  convention). Read by FramePipeline each frame. */
 export const blurRegions = {
   count: 0,
   /** x, y, width, height per region. */
@@ -157,7 +157,7 @@ export function useCanvasBlur<T extends HTMLElement>() {
 
 /** For a panel over the canvas: a ref that frosts the canvas behind it, and
  *  whether that's happening (so the panel can use a translucent tint, or a
- *  near-opaque fallback when the WebGL blur isn't running). */
+ *  near-opaque fallback when the blur isn't running). */
 export function useFrostedPanel<T extends HTMLElement>(): [
   (el: T | null) => void,
   boolean,

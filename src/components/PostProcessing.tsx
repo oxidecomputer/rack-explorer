@@ -5,45 +5,22 @@
  *
  * Copyright Oxide Computer Company
  */
-
-import { EffectComposer, N8AO, Outline } from '@react-three/postprocessing'
-import {
-  BlendFunction,
-  type EffectComposer as PPEffectComposer,
-  type OutlineEffect,
-} from 'postprocessing'
-import { useThree } from '@react-three/fiber'
-import { useContext, useEffect, useMemo, useRef, type ReactElement } from 'react'
+import { useFrame, useThree } from '@react-three/fiber'
+import { useContext, useEffect, useMemo } from 'react'
+import type * as THREE from 'three/webgpu'
 
 import { panelBlurActive } from '../atoms'
+import { FramePipeline, pipelineReady, type AOQuality } from '../render/pipeline'
+import { useRenderer } from '../render/renderer'
 import { onBlurRegionsChange, setBlurCanvas } from './canvasBlur'
-import { sharedComposerRef } from './composerRef'
-import { PanelBlurEffect, type PanelBlurQuality } from './PanelBlurEffect'
 import { SelectedObjectsContext } from './selectedObjects'
 
-export type AOQuality = 'full' | 'low' | 'off'
+/** CSS px per texel of the frosted-panel blur; 0 turns it off. */
+const BLUR_TEXEL = { high: 2, low: 4, off: 0 }
 
-// Stable identity — passing an inline arrow would force EffectComposer's
-// internal useImperativeHandle to tear down and re-attach on every re-render
-// of PostProcessing.
-const setSharedComposer = (composer: PPEffectComposer | null) => {
-  sharedComposerRef.current = composer
-}
-
-// N8AO turns on "transparency aware" mode (and keeps it on) as soon as any
-// transparent material is in the scene — here the floor grid, rack shadow and
-// hitboxes. That mode adds two extra scene renders into full-res half-float
-// targets, two depth copies and four scene traversals every frame. None of our
-// transparent objects need AO-correct compositing, so opt out. Setting
-// `configuration.transparencyAware = false` alone is a no-op (it already
-// starts false and the setter only reacts to changes), hence the direct flag.
-const disableAOTransparencyDetection = (
-  pass: { autoDetectTransparency: boolean } | null,
-) => {
-  if (pass) pass.autoDetectTransparency = false
-}
-
-export const PostProcessing = ({
+/** Draws every frame: the scene, ambient occlusion, selection outline and frosted
+ *  panels. Its useFrame priority turns off R3F's own rendering. */
+export function PostProcessing({
   aoQuality,
   enableOutline = true,
   panelBlurQuality = 'high',
@@ -52,92 +29,48 @@ export const PostProcessing = ({
   aoQuality: AOQuality
   enableOutline?: boolean
   /** Resolution of the frosted-panel blur (see canvasBlur.ts). */
-  panelBlurQuality?: PanelBlurQuality
-  // Composer MSAA samples; 0 disables it. Probed by the caller (probeMaxSamples)
-  // so it never exceeds what the GPU can allocate at this resolution.
+  panelBlurQuality?: 'high' | 'low' | 'off'
   multisampling?: number
-}) => {
-  const outlineRef = useRef<OutlineEffect>(null)
-  const patched = useRef(false)
+}) {
+  const renderer = useRenderer()
+  const invalidate = useThree((s) => s.invalidate)
   const selected = useContext(SelectedObjectsContext)
 
-  useEffect(() => {
-    if (outlineRef.current && !patched.current) {
-      // Skip the depth pass — it re-renders the entire scene to distinguish
-      // visible vs hidden edges, but we use the same color for both.
-      const depthPass = (
-        outlineRef.current as unknown as { depthPass?: { render: () => void } }
-      ).depthPass
-      if (depthPass) {
-        depthPass.render = () => {}
-      }
-      patched.current = true
-    }
-  }, [])
+  const pipeline = useMemo(
+    () =>
+      new FramePipeline(renderer, {
+        ao: aoQuality,
+        outline: enableOutline,
+        samples: multisampling,
+        blurTexel: BLUR_TEXEL[panelBlurQuality],
+      }),
+    [renderer, aoQuality, enableOutline, multisampling, panelBlurQuality],
+  )
 
-  const gl = useThree((s) => s.gl)
-  const invalidate = useThree((s) => s.invalidate)
-  // Frosts the canvas behind registered DOM panels, on every tier: it's three
-  // small passes in a composer that runs anyway.
-  const panelBlur = useMemo(() => new PanelBlurEffect(panelBlurQuality), [panelBlurQuality])
   useEffect(() => {
-    setBlurCanvas(gl.domElement)
-    panelBlur.setBackground(getComputedStyle(document.body).backgroundColor)
-    panelBlurActive.set(true)
-    // Panels move without the scene changing (sidebar toggles, resizes); redraw.
+    setBlurCanvas(renderer.domElement)
+    pipeline.setBackground(getComputedStyle(document.body).backgroundColor)
+    panelBlurActive.set(panelBlurQuality !== 'off')
     const unsubscribe = onBlurRegionsChange(invalidate)
     invalidate()
+    void pipelineReady.then(() => invalidate())
     return () => {
       unsubscribe()
       panelBlurActive.set(false)
       setBlurCanvas(null)
-      panelBlur.dispose()
+      pipeline.dispose()
     }
-  }, [panelBlur, gl, invalidate])
+  }, [pipeline, renderer, invalidate, panelBlurQuality])
 
-  const aoEnabled = aoQuality !== 'off'
-  const isLow = aoQuality === 'low'
-
-  const effects: ReactElement[] = []
-  if (aoEnabled) {
-    effects.push(
-      <N8AO
-        key="ao"
-        ref={disableAOTransparencyDetection}
-        color="black"
-        denoiseSamples={isLow ? 2 : 4}
-        denoiseRadius={isLow ? 6 : 12}
-        distanceFalloff={0.5}
-        aoRadius={0.1}
-        intensity={3.3}
-        halfRes
-      />,
+  useFrame(({ scene, camera, size }) => {
+    pipeline.render(
+      scene as THREE.Scene,
+      camera as THREE.PerspectiveCamera,
+      selected,
+      size.width,
+      size.height,
     )
-  }
-  if (enableOutline) {
-    effects.push(
-      <Outline
-        key="outline"
-        ref={outlineRef}
-        selection={selected}
-        edgeStrength={2.5}
-        blendFunction={BlendFunction.ALPHA}
-        visibleEdgeColor={4773271}
-        hiddenEdgeColor={4773271}
-        resolutionScale={0.5}
-      />,
-    )
-  }
+  }, 1)
 
-  // Last, so it blurs the finished frame (AO included).
-  effects.push(<primitive key="panel-blur" object={panelBlur} dispose={null} />)
-
-  // No enableNormalPass: N8AO reconstructs normals from the composer's depth
-  // texture and never reads the NormalPass, which would otherwise re-render
-  // the whole scene every frame for nothing.
-  return (
-    <EffectComposer ref={setSharedComposer} autoClear={false} multisampling={multisampling}>
-      {effects}
-    </EffectComposer>
-  )
+  return null
 }

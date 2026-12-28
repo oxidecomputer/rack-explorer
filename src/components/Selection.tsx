@@ -20,11 +20,8 @@ import * as THREE from 'three'
 
 import { NO_SELECTION, SelectedObjectsContext } from './selectedObjects'
 
-// Deliberately independent of @react-three/postprocessing: that package is a
-// single module that also pulls in postprocessing + n8ao, so importing its
-// selection context here would drag ~170kB into the main bundle and defeat the
-// lazy PostProcessing chunk. PostProcessing reads SelectedObjectsContext and
-// hands the list to <Outline selection>.
+// Collects the selected meshes. PostProcessing reads SelectedObjectsContext and
+// hands the list to FramePipeline, which outlines them.
 
 type Api = {
   selected: THREE.Object3D[]

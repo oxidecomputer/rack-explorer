@@ -7,8 +7,8 @@
  */
 
 import { getGPUTier, type ModelEntry, type TierResult } from '@pmndrs/detect-gpu'
-import { CameraControls, Environment, Grid, Stats } from '@react-three/drei'
-import { Canvas, useFrame, useThree } from '@react-three/fiber'
+import { CameraControls, Stats } from '@react-three/drei'
+import { Canvas, useFrame, useLoader, useThree } from '@react-three/fiber'
 import { useValue } from '@tldraw/state-react'
 import CameraControlsImpl from 'camera-controls'
 import { useReducedMotion } from 'motion/react'
@@ -42,9 +42,11 @@ import {
   tourStartScreen,
 } from './atoms'
 import { CanvasExporter } from './components/CanvasExporter'
+import { FloorGrid } from './components/FloorGrid'
 import { Hitbox } from './components/Hitbox'
 import { InstancedGLBModel } from './components/InstancedGLBModel'
 import { MOBILE_SPECS_PANEL_HEIGHT } from './components/MobileSpecsDrawer'
+import { PostProcessing } from './components/PostProcessing'
 import { SelectableGLBModel } from './components/SelectableGLBModel'
 import { ModifiedSelection } from './components/Selection'
 import { TourAnnotations } from './components/TourAnnotations'
@@ -68,6 +70,8 @@ import { eventsWithoutHover } from './perf/eventsWithoutHover'
 import type { FrameRateSample } from './perf/frameRateMonitor'
 import { markInit, parsePerfFlags, type PerfFlags } from './perf/harness'
 import { prefetchDrillInModels, preloadRackModels } from './preload'
+import type { AOQuality } from './render/pipeline'
+import { createRenderer, isWebGLBackend, useRenderer } from './render/renderer'
 
 const perfFlags = parsePerfFlags()
 
@@ -81,35 +85,19 @@ function filterPerforations(models: ModelConfig[]): ModelConfig[] {
   return models.filter((m) => !isPerforationModel(m))
 }
 
-// With the EffectComposer mounted, the scene renders into the composer's own
-// multisampled target and the canvas only ever receives one fullscreen
-// triangle. A canvas MSAA + depth buffer would be allocated at full resolution
-// and resolved every frame for nothing. `?post=none` renders straight to the
-// canvas, so it keeps both; `?canvasaa=on` restores them for ablation.
-const composerOwnsFrame = perfFlags.postOverride !== 'none' && perfFlags.canvasAA !== 'on'
-
 const includeModel = (model: ModelConfig) =>
   !(perfFlags.perforations === 'off' && isPerforationModel(model))
 
-// Start network + Draco decode for the rack overview, and the PostProcessing
-// chunk the scene also suspends on, at module load so they overlap GPU tier
-// detection instead of starting when the Canvas mounts. This does slow tier
-// detection itself (it shares bandwidth and main thread), but nothing is
-// visible until the models arrive, and first model frame is what improves —
-// measured 1.88s → 1.69s on a throttled cold load. Starting these only after
-// tier detection requested its benchmark chunk measured worse (1.76s).
+// Start network + Draco decode for the rack overview at module load, so it overlaps
+// GPU tier detection instead of starting when the Canvas mounts. This does slow tier
+// detection itself (it shares bandwidth and main thread), but nothing is visible
+// until the models arrive, and first model frame is what improves — measured
+// 1.88s → 1.69s on a throttled cold load.
 preloadRackModels(includeModel)
-const loadPostProcessing = () =>
-  import('./components/PostProcessing').then((m) => ({ default: m.PostProcessing }))
-void loadPostProcessing()
-const PostProcessing = lazy(loadPostProcessing)
-
 // Debug-only; lazy so tweakpane (~145kB) stays out of the main bundle.
 const DebugPanel = lazy(() =>
   import('./components/DebugPanel').then((m) => ({ default: m.DebugPanel })),
 )
-
-type AOQuality = 'full' | 'low' | 'off'
 
 // Harness is only referenced behind perfFlags.enabled; lazy-import keeps it out
 // of the production bundle when ?perf= is not set.
@@ -119,27 +107,45 @@ const PerfHarness = lazy(() =>
 
 const { ACTION } = CameraControlsImpl
 
+// Off, but R3F still assigns a type, and its default was removed from three.
+const NO_SHADOWS = { enabled: false, type: THREE.PCFShadowMap }
+
 function HDRIEnvironment() {
   const rotX = useValue(hdriRotationX)
   const rotY = useValue(hdriRotationY)
   const rotZ = useValue(hdriRotationZ)
   const intensity = useValue(environmentIntensity)
   const showBackground = useValue(showHdriBackground)
+  const scene = useThree((s) => s.scene)
   const invalidate = useThree((s) => s.invalidate)
-  const rotation = useMemo(() => new THREE.Euler(rotX, rotY, rotZ), [rotX, rotY, rotZ])
+  const image = useLoader(THREE.TextureLoader, './common/hdri.jpg')
+
+  // The scene is three's to mutate, not React state.
+  /* eslint-disable react-hooks/immutability */
   useEffect(() => {
+    const map = image.clone()
+    map.mapping = THREE.EquirectangularReflectionMapping
+    map.colorSpace = THREE.SRGBColorSpace
+    map.needsUpdate = true
+    scene.environment = map
+    return () => {
+      scene.environment = null
+      scene.background = null
+      map.dispose()
+    }
+  }, [image, scene])
+
+  useEffect(() => {
+    scene.environmentRotation.set(rotX, rotY, rotZ)
+    scene.environmentIntensity = intensity
+    scene.backgroundRotation.set(rotX, rotY, rotZ)
+    scene.backgroundIntensity = intensity
+    scene.background = showBackground ? scene.environment : null
     invalidate()
-  }, [rotX, rotY, rotZ, intensity, showBackground, invalidate])
-  return (
-    <Environment
-      files="./common/hdri.jpg"
-      environmentIntensity={intensity}
-      environmentRotation={rotation}
-      background={showBackground}
-      backgroundRotation={rotation}
-      backgroundIntensity={intensity}
-    />
-  )
+  }, [scene, image, rotX, rotY, rotZ, intensity, showBackground, invalidate])
+  /* eslint-enable react-hooks/immutability */
+
+  return null
 }
 
 function RackShadow() {
@@ -578,20 +584,6 @@ function FirstRenderMarker() {
   return null
 }
 
-// R3F disables auto-render whenever any useFrame has non-zero priority. When
-// the perf harness is active (priority ±Infinity) AND post-processing is off
-// (no EffectComposer at priority 1), nothing ends up calling gl.render().
-// This fills that gap. Only mounted in perf+post=none mode.
-function ManualRenderer() {
-  const gl = useThree((s) => s.gl)
-  const scene = useThree((s) => s.scene)
-  const camera = useThree((s) => s.camera)
-  useFrame(() => {
-    gl.render(scene, camera)
-  }, 0)
-  return null
-}
-
 function DebugStats({
   aoQuality,
   gpuTier,
@@ -601,7 +593,7 @@ function DebugStats({
   gpuTier: number | undefined
   perfFactor: number
 }) {
-  const gl = useThree((s) => s.gl)
+  const gl = useRenderer()
   const scene = useThree((s) => s.scene)
 
   useEffect(() => {
@@ -620,27 +612,18 @@ function DebugStats({
   useFrame(() => {
     const el = document.getElementById('debug-stats')
     if (el) {
-      const { triangles, calls } = gl.info.render
+      const { triangles, drawCalls } = gl.info.render
       let batches = 0
       let instances = 0
       scene.traverse((obj) => {
-        const o = obj as {
-          isInstancedMesh?: boolean
-          isInstancedMesh2?: boolean
-          count?: number
-          instancesCount?: number
-        }
-        if (o.isInstancedMesh2) {
+        if (obj instanceof THREE.InstancedMesh) {
           batches++
-          instances += o.instancesCount ?? 0
-        } else if (o.isInstancedMesh) {
-          batches++
-          instances += o.count ?? 0
+          instances += obj.count
         }
       })
       const dpr = gl.getPixelRatio()
       const tierLabel = gpuTier ?? '?'
-      el.textContent = `${(triangles / 1000).toFixed(1)}k tris · ${calls} calls · ${batches} batches / ${instances} instances · dpr ${dpr.toFixed(2)} · ao ${aoQuality} · factor ${perfFactor.toFixed(2)} · tier ${tierLabel}`
+      el.textContent = `${(triangles / 1000).toFixed(1)}k tris · ${drawCalls} calls · ${batches} batches / ${instances} instances · dpr ${dpr.toFixed(2)} · ao ${aoQuality} · factor ${perfFactor.toFixed(2)} · tier ${tierLabel}`
     }
     gl.info.reset()
   }, -Infinity)
@@ -675,7 +658,7 @@ function SceneContent({
   gpuTier,
   perfFactor,
   lowTier,
-  multisampling,
+  webglSamples,
 }: {
   aoQuality: AOQuality
   postMode: PerfFlags['postOverride']
@@ -683,8 +666,11 @@ function SceneContent({
   gpuTier: number | undefined
   perfFactor: number
   lowTier: boolean
-  multisampling: number
+  webglSamples: number
 }) {
+  const renderer = useRenderer()
+  // WebGPU guarantees 4×; `?msaa=<n>` forces a count for ablation.
+  const samples = perfFlags.msaaOverride ?? (isWebGLBackend(renderer) ? webglSamples : 4)
   const cameraControlsRef = useRef<CameraControls>(null)
   /** Idle-tour orbit direction, set by CameraFitter after each fit. */
   const spinDirectionRef = useRef<1 | -1>(1)
@@ -770,35 +756,22 @@ function SceneContent({
       ) : (
         <HDRIEnvironment />
       )}
-      {!lowTier && (
-        <Grid
-          cellSize={0.025}
-          sectionSize={0.025}
-          sectionColor="#373F41"
-          cellColor="#373F41"
-          scale={15}
-          position={[0, 0, 0]}
-          fadeDistance={25}
-          fadeStrength={0.5}
-        />
-      )}
+      {!lowTier && <FloorGrid />}
       {!isolatedToId && <RackShadow />}
       <ModifiedSelection>
-        {postMode !== 'none' && (
-          <PostProcessing
-            aoQuality={
-              postMode === 'outline+ao' || postMode === 'ao'
-                ? 'full'
-                : postMode === 'outline'
-                  ? 'off'
-                  : aoQuality
-            }
-            enableOutline={postMode !== 'ao'}
-            panelBlurQuality={lowTier ? 'low' : 'high'}
-            multisampling={multisampling}
-          />
-        )}
-        {postMode === 'none' && perfFlags.enabled && <ManualRenderer />}
+        <PostProcessing
+          aoQuality={
+            postMode === 'outline+ao' || postMode === 'ao'
+              ? 'full'
+              : postMode === 'outline' || postMode === 'none'
+                ? 'off'
+                : aoQuality
+          }
+          enableOutline={postMode !== 'ao' && postMode !== 'none'}
+          panelBlurQuality={postMode === 'none' ? 'off' : lowTier ? 'low' : 'high'}
+          multisampling={samples}
+        />
+        <CanvasExporter aoQuality={aoQuality} />
         <group
           onPointerDown={(e) => {
             pointerDownPos.current = { x: e.clientX, y: e.clientY }
@@ -941,7 +914,7 @@ function SceneContent({
               if (instancing === 'cloned') {
                 // Ablation: render each instance as its own SelectableGLBModel
                 // (cloned geometry + material per instance). Direct comparison
-                // against the InstancedMesh2 path.
+                // against the InstancedMesh path.
                 return (
                   <group key={node.id}>
                     {instancesById[node.id].map((inst, instIdx) => (
@@ -1013,7 +986,6 @@ function SceneContent({
       <CameraFitter controlsRef={cameraControlsRef} spinDirectionRef={spinDirectionRef} />
       <CameraOffset />
       <DebugStats aoQuality={aoQuality} gpuTier={gpuTier} perfFactor={perfFactor} />
-      <CanvasExporter />
       {perfFlags.enabled && (
         <>
           <FirstRenderMarker />
@@ -1086,10 +1058,11 @@ async function loadGPUBenchmarks(file: string): Promise<ModelEntry[]> {
   return entries
 }
 
+const MAX_REMOUNTS = 3
+
 export const Scene = () => {
-  // Null until getGPUTier() resolves. Canvas mount is deferred so GL context
-  // options (powerPreference, antialias, precision) can be tier-aware — these
-  // can't be changed after the WebGL context is created. Detection is ~30ms.
+  // Null until getGPUTier() resolves. Canvas mount waits for it so the first
+  // frame already uses the tier's DPR and materials. Detection is ~30ms.
   const [detectedConfig, setDetectedConfig] = useState<GPUConfig | null>(null)
   // Largest render-target edge the GPU allows; clamps DPR below. Null = no cap.
   const [maxBufferSize] = useState(() => probeMaxBufferSize())
@@ -1113,16 +1086,30 @@ export const Scene = () => {
     }
   }, [])
 
+  // A lost GPU device can't be revived, so remount the canvas with a new renderer.
+  // Give up after a few: something is crashing it every time.
+  const [rendererEpoch, setRendererEpoch] = useState(0)
+  const handleDeviceLost = () => setRendererEpoch((n) => Math.min(n + 1, MAX_REMOUNTS))
+
   if (!detectedConfig) return null
-  return <SceneCanvas detectedConfig={detectedConfig} maxBufferSize={maxBufferSize} />
+  return (
+    <SceneCanvas
+      key={rendererEpoch}
+      detectedConfig={detectedConfig}
+      maxBufferSize={maxBufferSize}
+      onDeviceLost={handleDeviceLost}
+    />
+  )
 }
 
 const SceneCanvas = ({
   detectedConfig,
   maxBufferSize,
+  onDeviceLost,
 }: {
   detectedConfig: GPUConfig
   maxBufferSize: number | null
+  onDeviceLost: () => void
 }) => {
   const lastMissTime = useRef(0)
   const postSetting = useValue(postProcessingSetting)
@@ -1130,10 +1117,6 @@ const SceneCanvas = ({
   // Respects a manual qualitySetting override and otherwise falls back to
   // (tier < 2). Same value the GLB model components observe.
   const lowTier = useValue(lowTierRendering)
-  // Tier-bound flag captured at mount for the GL context options below — these
-  // are immutable after WebGL context creation, so we can't track lowTier here.
-  const [tierAtMount] = useState(() => (detectedConfig.tier ?? 1) < 2)
-
   // Longest viewport edge in CSS px; tracked so the DPR cap re-tightens on resize.
   const [viewportEdge, setViewportEdge] = useState(() =>
     typeof window === 'undefined' ? 0 : Math.max(window.innerWidth, window.innerHeight),
@@ -1162,10 +1145,6 @@ const SceneCanvas = ({
   //
   // Both windows count rendering time, not wall-clock time: in demand mode an
   // idle scene produces no frames, and no frames must mean no promotion.
-  //
-  // precision is immutable after canvas mount, so a promoted user gets the
-  // Lambert→PBR / DPR / AO upgrade but stays on mediump until reload.
-  // (Antialiasing is the composer's MSAA, which is the same on every tier.)
   const baseTier = detectedConfig.tier ?? 1
   const [tierBump, setTierBump] = useState(0)
   const [promotionLocked, setPromotionLocked] = useState(false)
@@ -1189,18 +1168,12 @@ const SceneCanvas = ({
   const dprConfig = perfFlags.dprOverride ?? effectiveConfig.dpr
   const maxDpr = Array.isArray(dprConfig) ? dprConfig[1] : dprConfig
 
-  // Highest MSAA level EffectComposer can allocate here. bufferDprCap bounds the
+  // Highest MSAA level the WebGL2 backend can allocate here. bufferDprCap bounds the
   // edge but not total allocation, so probe the worst case (viewport × max DPR,
   // squared to over-estimate); bucketed to 256px to avoid re-probing per pixel.
   const effectiveMaxDpr = Math.min(maxDpr, bufferDprCap)
   const probeEdge = Math.ceil((viewportEdge * effectiveMaxDpr) / 256) * 256
-  const probedMultisampling = useMemo(
-    () => probeMaxSamples(probeEdge, probeEdge),
-    [probeEdge],
-  )
-  // `?msaa=<n>` forces a count for ablation, bypassing the probe.
-  const safeMultisampling = perfFlags.msaaOverride ?? probedMultisampling
-
+  const webglSamples = useMemo(() => probeMaxSamples(probeEdge, probeEdge), [probeEdge])
   // Adaptive AO quality: 'full' → 'off' as perf factor drops. Hysteresis
   // prevents flicker. Only takes effect when postSetting === 'auto' AND the
   // tier supports AO; otherwise the manual or tier-disabled value wins.
@@ -1314,15 +1287,14 @@ const SceneCanvas = ({
         performance={{ current: 1, min: 0.5, max: 1, debounce: 200 }}
         className="absolute inset-0 z-0"
         style={canvasStyle}
-        gl={{
-          outputColorSpace: 'srgb',
-          toneMapping: 0,
-          premultipliedAlpha: false,
-          powerPreference: 'high-performance',
-          antialias: !composerOwnsFrame && !tierAtMount,
-          depth: !composerOwnsFrame,
-          precision: tierAtMount ? 'mediump' : 'highp',
-        }}
+        gl={async ({ canvas }) =>
+          // R3F's types only know WebGLRenderer.
+          (await createRenderer(
+            canvas as HTMLCanvasElement,
+            onDeviceLost,
+          )) as unknown as THREE.WebGLRenderer
+        }
+        shadows={NO_SHADOWS}
         dpr={dpr}
         linear
         frameloop={isShowcase || isIdleTour || perfFlags.enabled ? 'always' : 'demand'}
@@ -1356,7 +1328,7 @@ const SceneCanvas = ({
           gpuTier={effectiveConfig.tier}
           perfFactor={perfFactor}
           lowTier={lowTier}
-          multisampling={safeMultisampling}
+          webglSamples={webglSamples}
         />
         <AdaptivePerformanceMonitor onSample={handleSample} resetKey={promotedTier} />
       </Canvas>

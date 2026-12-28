@@ -6,15 +6,7 @@
  * Copyright Oxide Computer Company
  */
 
-import {
-  extend,
-  useFrame,
-  useLoader,
-  useThree,
-  type ThreeElement,
-  type Vector3,
-} from '@react-three/fiber'
-import { InstancedMesh2 } from '@three.ez/instanced-mesh'
+import { useFrame, useLoader, type Vector3 } from '@react-three/fiber'
 import { computed } from '@tldraw/state'
 import { useValue } from '@tldraw/state-react'
 import { useReducedMotion } from 'motion/react'
@@ -32,17 +24,10 @@ import { isDescendantOf } from '../data/componentTree'
 import { dracoLoader } from '../loaders'
 import { downgradeMaterial, downgradeMaterials } from '../perf/materialDowngrade'
 import { ensureBoundsTree } from '../perf/raycasting'
+import { useRenderer } from '../render/renderer'
 import { useSelectionOffset } from '../useSelectionOffset'
 import { ModifiedSelect } from './Selection'
 import { applyExternalTextures, rewritePerforations } from './textureApply'
-
-extend({ InstancedMesh2 })
-
-declare module '@react-three/fiber' {
-  interface ThreeElements {
-    instancedMesh2: ThreeElement<typeof InstancedMesh2>
-  }
-}
 
 export interface GLBInstance {
   id: string
@@ -61,12 +46,78 @@ interface InstancedGLBModelProps {
 
 const DRAG_THRESHOLD = 5
 
-// Pre-allocated objects to avoid GC pressure in instance update loop
+// Pre-allocated objects to avoid GC pressure in the per-frame culling
 const _translation = new THREE.Matrix4()
 const _composed = new THREE.Matrix4()
-const _pos = new THREE.Vector3()
-const _quat = new THREE.Quaternion()
-const _scale = new THREE.Vector3()
+const _viewProjection = new THREE.Matrix4()
+const _frustum = new THREE.Frustum()
+const _sphere = new THREE.Sphere()
+
+/** One GLB mesh drawn once per instance (times its baked sub-instances). */
+type Batch = {
+  mesh: THREE.InstancedMesh
+  matrices: THREE.Matrix4[]
+  /** Bounds of one instance, all sub-instances included. */
+  bounds: THREE.Sphere
+  /** Which instance fills each slot of `mesh`: the visible ones, in order. */
+  drawn: number[]
+}
+
+const positionOf = ({ position }: GLBInstance) =>
+  (Array.isArray(position) ? position : [position, 0, 0]) as [number, number, number]
+
+function createBatch(
+  geometry: THREE.BufferGeometry,
+  material: THREE.Material | THREE.Material[],
+  matrices: THREE.Matrix4[],
+  capacity: number,
+): Batch {
+  const mesh = new THREE.InstancedMesh(geometry, material, capacity * matrices.length)
+  mesh.count = 0
+  // Culled per instance below; three would only test the whole batch.
+  mesh.frustumCulled = false
+  geometry.computeBoundingBox()
+  const box = new THREE.Box3()
+  for (const m of matrices) {
+    box.union(geometry.boundingBox!.clone().applyMatrix4(m))
+  }
+  return { mesh, matrices, bounds: box.getBoundingSphere(new THREE.Sphere()), drawn: [] }
+}
+
+/** Fills the batch with the instances inside the frustum, leaving out `hidden`.
+ *  Touches the GPU buffer only when that set changes. */
+function updateBatch(batch: Batch, instances: GLBInstance[], hidden: number) {
+  const { mesh, matrices, bounds, drawn } = batch
+  let count = 0
+  let changed = false
+  for (let i = 0; i < instances.length; i++) {
+    if (i === hidden) continue
+    const [x, y, z] = positionOf(instances[i])
+    _sphere.copy(bounds)
+    _sphere.center.x += x
+    _sphere.center.y += y
+    _sphere.center.z += z
+    if (!_frustum.intersectsSphere(_sphere)) continue
+    if (drawn[count] !== i) {
+      drawn[count] = i
+      changed = true
+      _translation.makeTranslation(x, y, z)
+      for (let s = 0; s < matrices.length; s++) {
+        _composed.multiplyMatrices(_translation, matrices[s])
+        mesh.setMatrixAt(count * matrices.length + s, _composed)
+      }
+    }
+    count++
+  }
+  if (changed) mesh.instanceMatrix.needsUpdate = true
+  if (changed || drawn.length !== count) {
+    drawn.length = count
+    mesh.count = count * matrices.length
+    mesh.visible = count > 0
+    // Raycasting recomputes this from the current instances.
+    mesh.boundingSphere = null
+  }
+}
 
 export const InstancedGLBModel = memo(function InstancedGLBModel({
   path,
@@ -76,7 +127,7 @@ export const InstancedGLBModel = memo(function InstancedGLBModel({
   animationSpeed = 1,
 }: InstancedGLBModelProps) {
   const pointerDownPos = useRef<{ x: number; y: number } | null>(null)
-  const gl = useThree((s) => s.gl)
+  const gl = useRenderer()
   const gltf = useLoader(GLTFLoader, path, (loader) => {
     loader.setDRACOLoader(dracoLoader)
   })
@@ -318,81 +369,54 @@ export const InstancedGLBModel = memo(function InstancedGLBModel({
 
   const selectedScene = selectedInstance ? overlayInfo.scene : null
 
-  // Create InstancedMesh2 instances imperatively since we need to compose matrices.
-  // Each batch holds sledCount × subCount instances, laid out as [sled0_sub0, sled0_sub1, ..., sled1_sub0, ...].
-  const instancedMeshes = useMemo(() => {
-    return meshes.map((mesh) => {
-      const subCount = mesh.matrices.length
-      const totalCapacity = instances.length * subCount
-      const geom = mesh.geometry.clone()
-      geom.deleteAttribute('instanceIndex')
-      const im = new InstancedMesh2(geom, mesh.material as THREE.Material, {
-        capacity: totalCapacity,
-        createEntities: true,
-        renderer: gl,
-      })
-      im.perObjectFrustumCulled = true
-      im.addInstances(totalCapacity, (entity, flatIdx) => {
-        const sledIdx = Math.floor(flatIdx / subCount)
-        const subIdx = flatIdx % subCount
-        const pos = instances[sledIdx].position
-        const p = Array.isArray(pos) ? pos : [pos, 0, 0]
-        _translation.makeTranslation(p[0] as number, p[1] as number, p[2] as number)
-        _composed.copy(_translation).multiply(mesh.matrices[subIdx])
-        _composed.decompose(_pos, _quat, _scale)
-        entity.position.copy(_pos)
-        entity.quaternion.copy(_quat)
-        entity.scale.copy(_scale)
-      })
-      return im
-    })
-  }, [meshes, instances, gl])
+  const batches = useMemo(
+    () =>
+      meshes.map((mesh) =>
+        createBatch(mesh.geometry.clone(), mesh.material, mesh.matrices, instances.length),
+      ),
+    [meshes, instances],
+  )
 
-  // Hide/show selected instance for the offset effect
-  const hideSelected = selectionOffset && selectedIndex >= 0
+  // The selected instance is drawn by the overlay clone when it slides out.
+  const hidden = selectionOffset ? selectedIndex : -1
 
-  useEffect(() => {
-    for (let mIdx = 0; mIdx < instancedMeshes.length; mIdx++) {
-      const im = instancedMeshes[mIdx]
-      const subCount = meshes[mIdx].matrices.length
-      for (let sledIdx = 0; sledIdx < instances.length; sledIdx++) {
-        const hide = !!(hideSelected && sledIdx === selectedIndex)
-        for (let subIdx = 0; subIdx < subCount; subIdx++) {
-          im.setVisibilityAt(sledIdx * subCount + subIdx, !hide)
-        }
-      }
-    }
-  }, [instancedMeshes, meshes, instances, selectedIndex, hideSelected])
+  // After the camera has moved for this frame, before PostProcessing renders it.
+  useFrame(({ camera }) => {
+    camera.updateMatrixWorld()
+    _viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+    _frustum.setFromProjectionMatrix(_viewProjection, camera.coordinateSystem)
+    for (const batch of batches) updateBatch(batch, instances, hidden)
+  }, 0.5)
 
-  // Dispose InstancedMesh2 instances and their cloned geometries. We can't
+  // Dispose the instanced meshes and their cloned geometries. We can't
   // dispose synchronously in the cleanup because React StrictMode's synthetic
-  // effect cycle (cleanup → setup) would dispose IMs that are still mounted
+  // effect cycle (cleanup → setup) would dispose meshes that are still mounted
   // in the scene for the upcoming setup, causing GL "deleted buffer" errors.
   // Defer dispose via microtask; the next setup cancels it if it's reusing
-  // the same IMs (StrictMode case). Different IMs (real prop change) → dispose.
+  // the same batches (StrictMode case). Different ones (real prop change) → dispose.
   const pendingDisposeRef = useRef<{
-    ims: InstancedMesh2[]
+    batches: Batch[]
     cancelled: boolean
   } | null>(null)
 
   useEffect(() => {
-    if (pendingDisposeRef.current && pendingDisposeRef.current.ims === instancedMeshes) {
+    if (pendingDisposeRef.current && pendingDisposeRef.current.batches === batches) {
       pendingDisposeRef.current.cancelled = true
       pendingDisposeRef.current = null
     }
     return () => {
-      const handle = { ims: instancedMeshes, cancelled: false }
+      const handle = { batches, cancelled: false }
       pendingDisposeRef.current = handle
       queueMicrotask(() => {
         if (handle.cancelled) return
         pendingDisposeRef.current = null
-        for (const im of handle.ims) {
-          im.geometry.dispose()
-          im.dispose()
+        for (const { mesh } of handle.batches) {
+          mesh.geometry.dispose()
+          mesh.dispose()
         }
       })
     }
-  }, [instancedMeshes])
+  }, [batches])
 
   const selectedGroupRef = useSelectionOffset(
     selectedIndex >= 0 && gateOpen,
@@ -423,10 +447,10 @@ export const InstancedGLBModel = memo(function InstancedGLBModel({
         }
         const intersection = e.intersections[0]
         if (intersection?.instanceId != null && intersection.object) {
-          const meshIdx = instancedMeshes.findIndex((im) => im === intersection.object)
-          if (meshIdx < 0) return
-          const subCount = meshes[meshIdx].matrices.length
-          const sledIdx = Math.floor(intersection.instanceId / subCount)
+          const batch = batches.find((b) => b.mesh === intersection.object)
+          if (!batch) return
+          const slot = Math.floor(intersection.instanceId / batch.matrices.length)
+          const sledIdx = batch.drawn[slot]
           const targetId = instances[sledIdx].id
           // Don't re-select the parent sled if we're already viewing one of its children
           const currentBase = selectedId.get().split(':')[0]
@@ -436,8 +460,8 @@ export const InstancedGLBModel = memo(function InstancedGLBModel({
         }
       }}
     >
-      {instancedMeshes.map((im, meshIdx) => (
-        <primitive key={meshIdx} object={im} />
+      {batches.map(({ mesh }, i) => (
+        <primitive key={i} object={mesh} />
       ))}
 
       {/* Render a single clone at the selected position for the outline effect */}

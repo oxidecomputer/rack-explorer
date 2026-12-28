@@ -13,7 +13,8 @@ with smooth camera animations, and can take guided tours with step-by-step walkt
 
 - **Dev server:** `bun run dev` (Vite)
 - **Build:** `bun run build` (runs `tsc -b && vite build`)
-- **Lint:** `bun run lint` (ESLint)
+- **Lint:** `bun run lint` (oxlint)
+- **Format:** `bun run fmt` (oxfmt)
 - **Preview prod build:** `bun run preview`
 - **Type check only:** `bunx tsc -b`
 
@@ -49,12 +50,18 @@ for instances.
 ### 3D Rendering (`src/Scene.tsx`)
 
 - React Three Fiber canvas with `CameraControls` for orbit/pan
+- Rendered by three's `WebGPURenderer` (`src/render/renderer.ts`): WebGPU where available,
+  otherwise its WebGL2 backend. `?backend=webgl` forces WebGL2; check visual changes on both
+- `vite.config.ts` aliases `three` to `src/render/three.ts`, so only one build of three
+  ships. Custom shaders are TSL node materials; GLSL (`ShaderMaterial`, `onBeforeCompile`,
+  `<Grid>` and similar drei components) doesn't work
 - `SelectableGLBModel` — renders a single GLB model
 - `InstancedGLBModel` — efficient instanced rendering for repeated components (single draw
-  call for ~32 instances)
+  call for ~32 instances), culling instances outside the view
 - GPU tier detection (`@pmndrs/detect-gpu`) adjusts DPR and post-processing
 - DRACO-compressed GLB models loaded via `src/loaders.ts`
-- Post-processing (selection outlines, AO) lazy-loaded via `React.lazy`
+- `FramePipeline` (`src/render/pipeline.ts`) draws each frame: scene, ambient occlusion,
+  selection outline, frosted panels. `PostProcessing.tsx` runs it from `useFrame`
 
 ### Selection & Navigation Flow
 
@@ -82,7 +89,7 @@ disabled — navigation is through tour controls only.
 
 ## Conventions
 
-- Prettier with 92 print width, import sorting (third-party → local `~/` → relative `./`)
+- oxfmt with 92 print width, import sorting (third-party → local `~/` → relative `./`)
 - Strict TypeScript (`tsconfig.app.json`)
 - Instance disposal: `InstancedGLBModel` manually disposes Three.js geometries/materials on
   unmount to prevent VRAM leaks
