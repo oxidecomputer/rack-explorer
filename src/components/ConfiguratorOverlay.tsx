@@ -14,15 +14,13 @@ import { memo, useEffect, useMemo, useState } from 'react'
 import * as THREE from 'three'
 
 import { rackCount } from '../atoms'
-import { cssColor } from '../cssColor'
 import {
   formatCount,
-  getRackPosition,
   RACK_CENTER,
   RACK_DIMENSIONS_MM,
   RACK_SIZE,
-  RACKS_PER_ROW,
 } from '../data/configurator'
+import { RackImpostors } from './RackImpostors'
 
 type Vec3 = [number, number, number]
 
@@ -51,24 +49,6 @@ function toGeometry(segments: [Vec3, Vec3][]) {
 function useDisposable<T extends { dispose: () => void }>(value: T) {
   useEffect(() => () => value.dispose(), [value])
   return value
-}
-
-/** Twelve edges of a box centered at `c`. */
-function boxEdges(c: Vec3, [w, h, d]: Vec3): [Vec3, Vec3][] {
-  const corner = (sx: number, sy: number, sz: number): Vec3 => [
-    c[0] + (sx * w) / 2,
-    c[1] + (sy * h) / 2,
-    c[2] + (sz * d) / 2,
-  ]
-  const edges: [Vec3, Vec3][] = []
-  for (const s of [-1, 1]) {
-    for (const t of [-1, 1]) {
-      edges.push([corner(-1, s, t), corner(1, s, t)])
-      edges.push([corner(s, -1, t), corner(s, 1, t)])
-      edges.push([corner(s, t, -1), corner(s, t, 1)])
-    }
-  }
-  return edges
 }
 
 /** Labels hide once the camera is further than this from the modelled rack
@@ -191,78 +171,6 @@ const RackDimensions = memo(function RackDimensions() {
   )
 })
 
-/** Solid fill for the placeholder racks, two steps lighter than the page
- *  background (`--surface-secondary`, neutral-100); rows further back fade a
- *  step closer to it. */
-const FILL_NEAR_TOKEN = '--color-neutral-200'
-const FILL_FAR_TOKEN = '--color-neutral-100'
-/** Rows past this many are fully faded to the far fill. */
-const FILL_FADE_ROWS = 6
-
-const _matrix = new THREE.Matrix4()
-const _color = new THREE.Color()
-
-/** Every rack after the first: an opaque box per rack (one instanced draw)
- *  so each rack hides the outlines behind it, plus one batch of outlines. */
-function AdditionalRacks({ count }: { count: number }) {
-  const edges = useDisposable(
-    useMemo(() => {
-      const segments: [Vec3, Vec3][] = []
-      for (let i = 1; i < count; i++) {
-        const [x, , z] = getRackPosition(i)
-        segments.push(...boxEdges([x, RACK_CENTER[1], z], RACK_SIZE))
-      }
-      return toGeometry(segments)
-    }, [count]),
-  )
-
-  const boxes = useDisposable(
-    useMemo(() => new THREE.BoxGeometry(RACK_SIZE[0], RACK_SIZE[1], RACK_SIZE[2]), []),
-  )
-  const fill = useDisposable(
-    useMemo(
-      () =>
-        new THREE.MeshBasicMaterial({
-          // Pushed back in depth so the coincident outline edges draw on top.
-          polygonOffset: true,
-          polygonOffsetFactor: 1,
-          polygonOffsetUnits: 1,
-        }),
-      [],
-    ),
-  )
-  const mesh = useDisposable(
-    useMemo(() => {
-      const near = cssColor(FILL_NEAR_TOKEN)
-      const far = cssColor(FILL_FAR_TOKEN)
-      const instances = Math.max(1, count - 1)
-      const m = new THREE.InstancedMesh(boxes, fill, instances)
-      m.count = count - 1
-      m.raycast = () => {}
-      for (let i = 1; i < count; i++) {
-        const [x, , z] = getRackPosition(i)
-        _matrix.makeTranslation(x, RACK_CENTER[1], z)
-        m.setMatrixAt(i - 1, _matrix)
-        const row = Math.floor(i / RACKS_PER_ROW)
-        _color.lerpColors(near, far, Math.min(1, row / FILL_FADE_ROWS))
-        m.setColorAt(i - 1, _color)
-      }
-      m.computeBoundingSphere()
-      return m
-    }, [count, boxes, fill]),
-  )
-
-  if (count <= 1) return null
-  return (
-    <>
-      <primitive object={mesh} />
-      <lineSegments geometry={edges} raycast={() => null}>
-        <lineBasicMaterial color={LINE_COLOR} />
-      </lineSegments>
-    </>
-  )
-}
-
 export function ConfiguratorOverlay() {
   const racks = useValue(rackCount)
   const invalidate = useThree((s) => s.invalidate)
@@ -271,7 +179,7 @@ export function ConfiguratorOverlay() {
   return (
     <>
       <RackDimensions />
-      <AdditionalRacks count={racks} />
+      <RackImpostors count={racks} />
     </>
   )
 }

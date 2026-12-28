@@ -115,6 +115,8 @@ Things to know:
 ## Structure
 
 - `src/Scene.tsx` — 3D scene, camera, selection, instanced rendering
+- `src/components/RackImpostors.tsx` — the configurator's extra racks, drawn as textured
+  boxes
 - `src/data/componentTree.ts` — hardware hierarchy (rack → sleds → components)
 - `src/data/guidedTours.ts` — tour definitions
 - `src/data/specifications.ts` — hardware specs shown in the side panel

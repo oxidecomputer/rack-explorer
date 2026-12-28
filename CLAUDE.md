@@ -52,6 +52,10 @@ for instances.
 - `SelectableGLBModel` — renders a single GLB model
 - `InstancedGLBModel` — efficient instanced rendering for repeated components (single draw
   call for ~32 instances)
+- `RackImpostors` — configurator racks after the first: relief-mapped boxes textured from a
+  runtime bake of the real rack (`rackImpostor.ts`), lit by the scene. Rebakes when the sled
+  count changes, so model and material edits need no extra step. See "Rack impostors" in
+  `src/perf/PERF.md` for how it works, costs and limits
 - GPU tier detection (`@pmndrs/detect-gpu`) adjusts DPR and post-processing
 - DRACO-compressed GLB models loaded via `src/loaders.ts`
 - Post-processing (selection outlines, AO) lazy-loaded via `React.lazy`

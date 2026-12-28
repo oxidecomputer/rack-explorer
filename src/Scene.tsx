@@ -56,6 +56,7 @@ import { ConfiguratorOverlay } from './components/ConfiguratorOverlay'
 import { Hitbox } from './components/Hitbox'
 import { InstancedGLBModel } from './components/InstancedGLBModel'
 import { MOBILE_SPECS_PANEL_HEIGHT } from './components/MobileSpecsDrawer'
+import { RackShadow } from './components/RackShadow'
 import { SelectableGLBModel } from './components/SelectableGLBModel'
 import { ModifiedSelection } from './components/Selection'
 import { TourAnnotations } from './components/TourAnnotations'
@@ -73,7 +74,12 @@ import {
   resolveWaypoint,
   type ModelConfig,
 } from './data/componentTree'
-import { getLayoutBounds, getLayoutWaypoint, RACK_SIZE } from './data/configurator'
+import {
+  getLayoutBounds,
+  getLayoutWaypoint,
+  RACK_PITCH,
+  RACK_SIZE,
+} from './data/configurator'
 import { detectSoftwareRendering, probeMaxBufferSize, probeMaxSamples } from './gpuProbe'
 import { AdaptivePerformanceMonitor } from './perf/AdaptivePerformanceMonitor'
 import { eventsWithoutHover } from './perf/eventsWithoutHover'
@@ -84,7 +90,7 @@ import { prefetchDrillInModels, preloadRackModels } from './preload'
 const perfFlags = parsePerfFlags()
 
 /** One raised-floor tile: a rack's width. */
-const FLOOR_TILE = RACK_SIZE[0]
+const FLOOR_TILE = RACK_PITCH
 /** Center the modelled rack on its tiles: one tile wide, and two tiles deep
  *  with an equal margin front and back (≈ (1200 − 1060) / 2 = 70 mm). Grid
  *  lines fall on multiples of the tile from this point. */
@@ -165,44 +171,11 @@ function HDRIEnvironment() {
   )
 }
 
-function RackShadow() {
-  const meshRef = useRef<THREE.Mesh>(null)
-  const material = useMemo(() => {
-    const canvas = document.createElement('canvas')
-    canvas.width = 256
-    canvas.height = 256
-    const ctx = canvas.getContext('2d')!
-    const gradient = ctx.createRadialGradient(128, 128, 0, 128, 128, 128)
-    gradient.addColorStop(0, 'rgba(0, 0, 0, 1)')
-    gradient.addColorStop(0.5, 'rgba(0, 0, 0, 0.5)')
-    gradient.addColorStop(1, 'rgba(0, 0, 0, 0)')
-    ctx.fillStyle = gradient
-    ctx.fillRect(0, 0, 256, 256)
-    const texture = new THREE.CanvasTexture(canvas)
-    return new THREE.MeshBasicMaterial({
-      map: texture,
-      transparent: true,
-      depthWrite: false,
-    })
-  }, [])
-
-  useEffect(() => {
-    return () => {
-      material.map?.dispose()
-      material.dispose()
-    }
-  }, [material])
-
-  return (
-    <mesh
-      ref={meshRef}
-      rotation-x={-Math.PI / 2}
-      position={[0, 0.001, 0]}
-      material={material}
-    >
-      <planeGeometry args={[1, 1.75]} />
-    </mesh>
-  )
+/** Its own component so a rack-count change re-renders only this. */
+function RackShadows() {
+  const isConfigure = useValue(navigationMode) === 'configure'
+  const racks = useValue(rackCount)
+  return <RackShadow racks={isConfigure ? racks : 1} />
 }
 
 /** Floor: raised data center tiles, one rack wide (600 mm), with the
@@ -986,7 +959,7 @@ function SceneContent({
         <HDRIEnvironment />
       )}
       {!lowTier && <DataCenterFloor />}
-      {!isolatedToId && <RackShadow />}
+      {!isolatedToId && <RackShadows />}
       <ModifiedSelection>
         {postMode !== 'none' && (
           <PostProcessing
