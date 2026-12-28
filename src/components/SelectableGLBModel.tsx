@@ -21,6 +21,7 @@ import { useRenderer } from '../render/renderer'
 import { useSelectionOffset } from '../useSelectionOffset'
 import { ModifiedSelect } from './Selection'
 import { applyExternalTextures, rewritePerforations } from './textureApply'
+import { skipWhenHidden } from './visibility'
 
 interface SelectableGLBModelProps {
   id: string
@@ -29,6 +30,8 @@ interface SelectableGLBModelProps {
   clickable?: boolean
   /** Map of material name → texture path to apply */
   textures?: Record<string, string>
+  /** Hidden models keep their GPU resources, so showing them again is cheap. */
+  visible?: boolean
   /** Offset applied when selected (animated) */
   selectionOffset?: [number, number, number]
 }
@@ -39,6 +42,7 @@ export const SelectableGLBModel = memo(function SelectableGLBModel({
   position = [0, 0, 0],
   clickable = true,
   textures,
+  visible = true,
   selectionOffset,
 }: SelectableGLBModelProps) {
   const gltf = useLoader(GLTFLoader, path, (loader) => {
@@ -80,7 +84,7 @@ export const SelectableGLBModel = memo(function SelectableGLBModel({
   // through downgrade, so the lookup works for both Standard and Lambert.
   useEffect(() => {
     if (!textures) return
-    return applyExternalTextures(textures, () => {
+    applyExternalTextures(textures, () => {
       const mats: THREE.Material[] = []
       scene.traverse((child) => {
         if (child instanceof THREE.Mesh) {
@@ -111,10 +115,14 @@ export const SelectableGLBModel = memo(function SelectableGLBModel({
   const selected = useValue(isSelected)
   const outlined = useValue(isOutlined)
 
-  const offsetGroupRef = useSelectionOffset(selected, selectionOffset)
+  const offsetGroupRef = useSelectionOffset(selected && visible, selectionOffset, !visible)
 
   return (
-    <ModifiedSelect enabled={outlined}>
+    <ModifiedSelect
+      enabled={outlined && visible}
+      visible={visible}
+      raycast={skipWhenHidden}
+    >
       <group position={position}>
         <group ref={offsetGroupRef}>
           <primitive object={scene} />

@@ -12,7 +12,7 @@ import { Canvas, useFrame, useLoader, useThree } from '@react-three/fiber'
 import { useValue } from '@tldraw/state-react'
 import CameraControlsImpl from 'camera-controls'
 import { useReducedMotion } from 'motion/react'
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three'
 
 import {
@@ -43,7 +43,6 @@ import {
 } from './atoms'
 import { CanvasExporter } from './components/CanvasExporter'
 import { FloorGrid } from './components/FloorGrid'
-import { Hitbox } from './components/Hitbox'
 import { InstancedGLBModel } from './components/InstancedGLBModel'
 import { MOBILE_SPECS_PANEL_HEIGHT } from './components/MobileSpecsDrawer'
 import { PostProcessing } from './components/PostProcessing'
@@ -53,8 +52,6 @@ import { TourAnnotations } from './components/TourAnnotations'
 import { WireframeCube } from './components/WireframeCube'
 import {
   componentTree,
-  getDescendantHitboxes,
-  getDescendantModels,
   getInstanceContext,
   getInstances,
   getNode,
@@ -69,7 +66,12 @@ import { AdaptivePerformanceMonitor } from './perf/AdaptivePerformanceMonitor'
 import { eventsWithoutHover } from './perf/eventsWithoutHover'
 import type { FrameRateSample } from './perf/frameRateMonitor'
 import { markInit, parsePerfFlags, type PerfFlags } from './perf/harness'
+import { onIdle } from './onIdle'
+import { slidingGroups } from './useSelectionOffset'
 import { prefetchDrillInModels, preloadRackModels } from './preload'
+import type { FramePipeline } from './render/pipeline'
+import { DrillInView } from './components/DrillInView'
+import { skipWhenHidden } from './components/visibility'
 import type { AOQuality } from './render/pipeline'
 import { createRenderer, isWebGLBackend, useRenderer } from './render/renderer'
 
@@ -295,6 +297,8 @@ const FIXED_FOV = 15
 const DEFAULT_FIT_FRACTION = 1 / 1.5
 
 const _camTarget = new THREE.Vector3()
+const _slide = new THREE.Vector3()
+const _slideBox = new THREE.Box3()
 const _forward = new THREE.Vector3()
 const _worldUp = new THREE.Vector3(0, 1, 0)
 const _right = new THREE.Vector3()
@@ -334,25 +338,31 @@ const RACK_BOX: THREE.Box3 | null = _rackWaypoint?.scale
   : null
 
 /** Walk the scene to find objects tagged with the selected id (or its base id)
- *  and union their world-space bboxes. Skips recursion into matched subtrees. */
+ *  and union their world-space bboxes. Skips hidden objects and recursion into
+ *  matched subtrees. Ignores the slide-out offset, so the framing is the same however
+ *  the selection was reached. */
 function findSelectedBox(scene: THREE.Scene, sel: string): THREE.Box3 | null {
   const baseId = sel.split(':')[0]
   const box = new THREE.Box3()
   let found = false
-  function walk(obj: THREE.Object3D) {
+  function walk(obj: THREE.Object3D, parentSlide: THREE.Vector3 | null) {
+    if (!obj.visible) return
+    const slide = slidingGroups.has(obj) ? obj.position : parentSlide
     const id = obj.userData?.id
     if (typeof id === 'string' && (id === sel || id === baseId)) {
       // Walk parents up, then children down — useFrame runs before R3F's
       // pre-render scene matrix update, so ancestor matrixWorlds may reflect
       // the previous selection's instance position.
       obj.updateWorldMatrix(true, true)
-      box.expandByObject(obj)
+      _slideBox.setFromObject(obj)
+      if (slide) _slideBox.translate(_slide.copy(slide).negate())
+      box.union(_slideBox)
       found = true
       return
     }
-    for (const child of obj.children) walk(child)
+    for (const child of obj.children) walk(child, slide)
   }
-  walk(scene)
+  walk(scene, null)
   if (!found || box.isEmpty()) return null
   return box
 }
@@ -424,6 +434,7 @@ function CameraFitter({
   const reducedMotion = useReducedMotion()
   const isFirstFitRef = useRef(true)
   const lastFitKeyRef = useRef('')
+  const heldFitKeyRef = useRef('')
   const invalidate = useThree((s) => s.invalidate)
 
   useEffect(() => {
@@ -449,6 +460,14 @@ function CameraFitter({
       : ''
     const fitKey = `${sel}|${navMode}|${size.width}|${size.height}|${panelVisible}|${wpKey}|${fitFractionMult}|${maxZoomMult}`
     if (fitKey === lastFitKeyRef.current) return
+    // Start an animated move one frame late. A new view's first frame can be slow,
+    // and the controls would skip ahead by that long if already moving.
+    const animate = !isFirstFitRef.current && !reducedMotion
+    if (animate && heldFitKeyRef.current !== fitKey) {
+      heldFitKeyRef.current = fitKey
+      invalidate()
+      return
+    }
 
     // Step-level waypoint overrides the selected component's default. When the
     // step provides an explicit `scale` it acts as a focus volume (great for
@@ -527,7 +546,6 @@ function CameraFitter({
     controlsRef.current.minDistance = Math.min(fitDistance, minDolly)
     controlsRef.current.maxDistance = maxDistance * maxZoomMult
 
-    const animate = !isFirstFitRef.current && !reducedMotion
     isFirstFitRef.current = false
     if (animate) {
       // Scale fit duration with travel distance — small moves stay snappy,
@@ -615,7 +633,7 @@ function DebugStats({
       const { triangles, drawCalls } = gl.info.render
       let batches = 0
       let instances = 0
-      scene.traverse((obj) => {
+      scene.traverseVisible((obj) => {
         if (obj instanceof THREE.InstancedMesh) {
           batches++
           instances += obj.count
@@ -651,6 +669,8 @@ function DebugOverlay() {
   )
 }
 
+const drillInNodes = (componentTree.children ?? []).filter((c) => c.children?.length)
+
 function SceneContent({
   aoQuality,
   postMode,
@@ -678,9 +698,24 @@ function SceneContent({
   const tourStep = useValue(activeTourStep)
   const pointerDownPos = useRef<{ x: number; y: number } | null>(null)
 
-  // SceneContent only commits once its initial models have loaded (the R3F
-  // root suspends until then), so this runs after the first full scene.
-  useEffect(() => prefetchDrillInModels(includeModel), [])
+  // Drill-in views are mounted hidden, one at a time, while the browser is idle, and
+  // their GPU resources built, so opening one drops no frames. The effect first runs
+  // once the rack has loaded (the R3F root suspends until then).
+  const scene = useThree((s) => s.scene) as THREE.Scene
+  const camera = useThree((s) => s.camera) as THREE.PerspectiveCamera
+  const pipelineRef = useRef<FramePipeline | null>(null)
+  const [warmCount, setWarmCount] = useState(0)
+  const warmNext = useCallback(
+    () =>
+      onIdle(() => {
+        void prefetchDrillInModels(includeModel)
+          .then(() => pipelineRef.current?.prepare(scene, camera))
+          .catch((err) => console.warn('Warm-up failed', err))
+          .then(() => setWarmCount((n) => n + 1))
+      }),
+    [scene, camera],
+  )
+  useEffect(() => warmNext(), [warmNext])
 
   const baseId = currentSelectedId.split(':')[0]
 
@@ -709,22 +744,11 @@ function SceneContent({
     [currentSelectedId],
   )
 
-  // Collect descendant models for the active parent (e.g. cosmo interior when inside compute-sled)
-  const descendantModels = useMemo(
-    () =>
-      viewingChildOfId
-        ? getDescendantModels(viewingChildOfId).filter(
-            ({ model }) => !(perfFlags.perforations === 'off' && isPerforationModel(model)),
-          )
-        : [],
-    [viewingChildOfId],
-  )
-
-  // Click-target volumes for descendants without a model (e.g. disks).
-  const descendantHitboxes = useMemo(
-    () => (viewingChildOfId ? getDescendantHitboxes(viewingChildOfId) : []),
-    [viewingChildOfId],
-  )
+  /** Set when a tour step isolates one instance without going inside it. */
+  const isolatedInstanceNode =
+    isolatedToId && !viewingChildOfId
+      ? componentTree.children?.find((c) => c.id === isolatedToId && c.instances)
+      : undefined
 
   // Stable instance arrays for instanced components (avoids re-render cycles in ModifiedSelect)
   const instancesById = useMemo(() => {
@@ -757,7 +781,9 @@ function SceneContent({
         <HDRIEnvironment />
       )}
       {!lowTier && <FloorGrid />}
-      {!isolatedToId && <RackShadow />}
+      <group visible={!isolatedToId}>
+        <RackShadow />
+      </group>
       <ModifiedSelection>
         <PostProcessing
           aoQuality={
@@ -770,6 +796,7 @@ function SceneContent({
           enableOutline={postMode !== 'ao' && postMode !== 'none'}
           panelBlurQuality={postMode === 'none' ? 'off' : lowTier ? 'low' : 'high'}
           multisampling={samples}
+          pipelineRef={pipelineRef}
         />
         <CanvasExporter aoQuality={aoQuality} />
         <group
@@ -825,89 +852,60 @@ function SceneContent({
             }
           }}
         >
-          {/* Rack model — only at rack level */}
-          {!isolatedToId &&
-            getNodeModels(componentTree).map((model, i) => (
-              <SelectableGLBModel
-                key={`${componentTree.id}-${i}`}
-                id={componentTree.id}
-                path={model.path}
-                clickable={model.clickable ?? true}
-              />
-            ))}
+          {/* Models outside the current view are hidden, not unmounted: rebuilding
+              them on the way back drops frames. */}
+          {getNodeModels(componentTree).map((model, i) => (
+            <SelectableGLBModel
+              key={`${componentTree.id}-${i}`}
+              id={componentTree.id}
+              path={model.path}
+              clickable={model.clickable ?? true}
+              visible={!isolatedToId}
+            />
+          ))}
 
           {/* Wireframe rack outline whenever the rest of the rack is hidden */}
-          {isolatedToId && <RackWireframe />}
+          <group visible={!!isolatedToId} raycast={skipWhenHidden}>
+            <RackWireframe />
+          </group>
+
+          {/* Drill-in views: sled and switch internals */}
+          {drillInNodes.map((node, i) => (
+            <DrillInView
+              key={`${node.id}-inside`}
+              node={node}
+              selection={currentSelectedId}
+              visible={viewingChildOfId === node.id && !!instanceCtx}
+              warm={i < warmCount}
+              include={includeModel}
+              onMount={warmNext}
+            />
+          ))}
+
+          {/* Isolation on an instanced top-level node (e.g. power-shelf): just the
+              targeted instance, to match drilldown framing. */}
+          {isolatedInstanceNode && instanceCtx && (
+            <group position={instanceCtx.instancePosition}>
+              {filterPerforations(getNodeModels(isolatedInstanceNode)).map((model, i) => (
+                <SelectableGLBModel
+                  key={`${isolatedInstanceNode.id}-iso-${i}`}
+                  id={`${isolatedInstanceNode.id}:${instanceCtx.instanceIndex}`}
+                  path={model.path}
+                  clickable={false}
+                  textures={model.textures}
+                />
+              ))}
+            </group>
+          )}
 
           {/* Top-level components from tree */}
           {componentTree.children?.map((node) => {
             const models = filterPerforations(getNodeModels(node))
             if (models.length === 0) return null
 
-            // Hide non-active siblings when focused (drilldown or isolation)
-            if (isolatedToId && isolatedToId !== node.id) return null
-
-            // Isolation-only on an instanced top-level node (e.g. power-shelf):
-            // render just the targeted instance to match drilldown framing.
-            if (
-              isolatedToId === node.id &&
-              !viewingChildOfId &&
-              node.instances &&
-              instanceCtx
-            ) {
-              return (
-                <group key={node.id} position={instanceCtx.instancePosition}>
-                  {models.map((model, i) => (
-                    <SelectableGLBModel
-                      key={`${node.id}-iso-${i}`}
-                      id={`${node.id}:${instanceCtx.instanceIndex}`}
-                      path={model.path}
-                      clickable={false}
-                      textures={model.textures}
-                    />
-                  ))}
-                </group>
-              )
-            }
-
-            // When drilled into this component, render its descendant models
-            if (viewingChildOfId === node.id && instanceCtx) {
-              return (
-                <group key={node.id} position={instanceCtx.instancePosition}>
-                  {models
-                    .filter((m) => m.showModelInChildView)
-                    .map((model, i) => (
-                      <SelectableGLBModel
-                        key={`${node.id}-parent-${i}`}
-                        id={node.id}
-                        path={model.path}
-                        clickable={false}
-                        textures={model.textures}
-                      />
-                    ))}
-                  {descendantModels
-                    .filter(({ node: d }) => !d.hiddenWhenSelected?.includes(baseId))
-                    .map(({ node: d, model }, i) => (
-                      <SelectableGLBModel
-                        key={`${d.id}-${i}`}
-                        id={d.id}
-                        path={model.path}
-                        clickable={model.clickable ?? true}
-                        textures={model.textures}
-                        selectionOffset={d.selectionOffset}
-                      />
-                    ))}
-                  {descendantHitboxes.map((d) => (
-                    <Hitbox
-                      key={`${d.id}-hitbox`}
-                      id={d.id}
-                      target={d.waypoint!.target}
-                      scale={d.waypoint!.scale!}
-                    />
-                  ))}
-                </group>
-              )
-            }
+            const visible =
+              !isolatedToId ||
+              (isolatedToId === node.id && !(node.instances && instanceCtx))
 
             // Instanced rendering — one InstancedGLBModel per model
             if (node.instances) {
@@ -924,6 +922,7 @@ function SceneContent({
                             key={`${node.id}-${instIdx}-${i}`}
                             id={inst.id}
                             path={model.path}
+                            visible={visible}
                           />
                         ))}
                       </group>
@@ -941,6 +940,7 @@ function SceneContent({
                       selectionOffset={node.selectionOffset}
                       textures={model.textures}
                       animationSpeed={model.animationSpeed}
+                      visible={visible}
                     />
                   ))}
                 </group>
@@ -956,6 +956,7 @@ function SceneContent({
                     id={node.id}
                     path={model.path}
                     position={model.position}
+                    visible={visible}
                   />
                 ))}
               </group>

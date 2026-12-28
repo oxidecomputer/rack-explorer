@@ -20,7 +20,7 @@ import {
   selectedId,
   selectionAnimGateOpen,
 } from '../atoms'
-import { isDescendantOf } from '../data/componentTree'
+import { getInstanceContext, isDescendantOf } from '../data/componentTree'
 import { dracoLoader } from '../loaders'
 import { downgradeMaterial, downgradeMaterials } from '../perf/materialDowngrade'
 import { ensureBoundsTree } from '../perf/raycasting'
@@ -28,6 +28,7 @@ import { useRenderer } from '../render/renderer'
 import { useSelectionOffset } from '../useSelectionOffset'
 import { ModifiedSelect } from './Selection'
 import { applyExternalTextures, rewritePerforations } from './textureApply'
+import { skipWhenHidden } from './visibility'
 
 export interface GLBInstance {
   id: string
@@ -42,6 +43,8 @@ interface InstancedGLBModelProps {
   textures?: Record<string, string>
   /** Multiplier on the AnimationMixer's timeScale (default 1). */
   animationSpeed?: number
+  /** Hidden models keep their GPU resources, so showing them again is cheap. */
+  visible?: boolean
 }
 
 const DRAG_THRESHOLD = 5
@@ -125,6 +128,7 @@ export const InstancedGLBModel = memo(function InstancedGLBModel({
   selectionOffset,
   textures,
   animationSpeed = 1,
+  visible = true,
 }: InstancedGLBModelProps) {
   const pointerDownPos = useRef<{ x: number; y: number } | null>(null)
   const gl = useRenderer()
@@ -195,18 +199,29 @@ export const InstancedGLBModel = memo(function InstancedGLBModel({
   const selectedIndexAtom = useMemo(
     () =>
       computed('instsel-' + path, () => {
-        const sel = selectedId.get()
-        for (let i = 0; i < instances.length; i++) {
-          const inst = instances[i]
-          if (inst.id === sel) return i
-          if (inst.id.split(':')[0] === sel) return i
-        }
-        return -1
+        // Drilling into an instance keeps it selected here, so it's still pulled
+        // out when the rack comes back.
+        const context = getInstanceContext(selectedId.get())
+        const base = instances[0]?.id.split(':')[0]
+        return context && context.instanceAncestor.id === base ? context.instanceIndex : -1
       }),
     [instances, path],
   )
   const selectedIndex = useValue(selectedIndexAtom)
   const selectedInstance = selectedIndex >= 0 ? instances[selectedIndex] : undefined
+
+  // Whether the current selection skips its slide-out: it was made while the rack
+  // was hidden, or in the same step that showed it.
+  const appearance = useRef<{ visible: boolean; index: number; snap: boolean }>(null)
+  const last = appearance.current
+  if (!last || last.visible !== visible || last.index !== selectedIndex) {
+    appearance.current = {
+      visible,
+      index: selectedIndex,
+      snap: !last || !visible || !last.visible,
+    }
+  }
+  const snap = appearance.current!.snap
 
   // Outline overlay: clone (and optionally downgrade) the scene once per
   // gltf+lowTier combination. The clone is reused across selection changes —
@@ -244,7 +259,6 @@ export const InstancedGLBModel = memo(function InstancedGLBModel({
   // `binding.restoreOriginalState`, so the second mount needs to re-establish
   // the end pose on the new mixer instance.
   const lastConfiguredMixerRef = useRef<THREE.AnimationMixer | null>(null)
-  const startWithSelection = useRef(selectedInstance != null).current
   // Actions currently in flight for the active selection. The 'finished'
   // listener (registered once per mixer instance, not per selection) consults
   // this so that switching sleds mid-animation doesn't lose track of the
@@ -300,7 +314,7 @@ export const InstancedGLBModel = memo(function InstancedGLBModel({
       return
     }
 
-    if (isNewMixer || reducedMotion) {
+    if (isNewMixer || snap || reducedMotion) {
       // Fresh mixer with an active selection (initial mount, drilldown
       // return, or strict-mode synthetic remount), or user has reduced
       // motion enabled. Snap bones to the end pose so the handle reads
@@ -338,7 +352,7 @@ export const InstancedGLBModel = memo(function InstancedGLBModel({
     // clamped end pose (handle = unlocked) would render for one frame before
     // the next useFrame's mixer.update advances from rest.
     mixer.update(0)
-  }, [selectedInstance, selectionClips, reducedMotion])
+  }, [selectedInstance, selectionClips, snap, reducedMotion])
 
   useFrame((state, delta) => {
     if (!mixerRef.current || !playingRef.current) return
@@ -351,7 +365,7 @@ export const InstancedGLBModel = memo(function InstancedGLBModel({
   // lowTier toggle these are separate material refs, so both need the texture.
   useEffect(() => {
     if (!textures) return
-    return applyExternalTextures(textures, () => {
+    applyExternalTextures(textures, () => {
       const mats: THREE.Material[] = []
       for (const m of meshes) {
         const ms = Array.isArray(m.material) ? m.material : [m.material]
@@ -367,12 +381,12 @@ export const InstancedGLBModel = memo(function InstancedGLBModel({
     })
   }, [meshes, overlayInfo, textures])
 
-  const selectedScene = selectedInstance ? overlayInfo.scene : null
+  const selectedScene = overlayInfo.scene
 
   const batches = useMemo(
     () =>
       meshes.map((mesh) =>
-        createBatch(mesh.geometry.clone(), mesh.material, mesh.matrices, instances.length),
+        createBatch(mesh.geometry, mesh.material, mesh.matrices, instances.length),
       ),
     [meshes, instances],
   )
@@ -382,13 +396,14 @@ export const InstancedGLBModel = memo(function InstancedGLBModel({
 
   // After the camera has moved for this frame, before PostProcessing renders it.
   useFrame(({ camera }) => {
+    if (!visible) return
     camera.updateMatrixWorld()
     _viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
     _frustum.setFromProjectionMatrix(_viewProjection, camera.coordinateSystem)
     for (const batch of batches) updateBatch(batch, instances, hidden)
   }, 0.5)
 
-  // Dispose the instanced meshes and their cloned geometries. We can't
+  // Dispose the instanced meshes; their geometry belongs to the cached GLTF. We can't
   // dispose synchronously in the cleanup because React StrictMode's synthetic
   // effect cycle (cleanup → setup) would dispose meshes that are still mounted
   // in the scene for the upcoming setup, causing GL "deleted buffer" errors.
@@ -411,7 +426,6 @@ export const InstancedGLBModel = memo(function InstancedGLBModel({
         if (handle.cancelled) return
         pendingDisposeRef.current = null
         for (const { mesh } of handle.batches) {
-          mesh.geometry.dispose()
           mesh.dispose()
         }
       })
@@ -421,12 +435,12 @@ export const InstancedGLBModel = memo(function InstancedGLBModel({
   const selectedGroupRef = useSelectionOffset(
     selectedIndex >= 0 && gateOpen,
     selectionOffset,
-    startWithSelection,
+    snap,
     selectedIndex,
   )
 
   useEffect(() => {
-    if (!selectedInstance || !selectedScene) return
+    if (!selectedInstance) return
     selectedScene.traverse((child) => {
       child.userData = { id: selectedInstance.id }
     })
@@ -434,6 +448,8 @@ export const InstancedGLBModel = memo(function InstancedGLBModel({
 
   return (
     <group
+      visible={visible}
+      raycast={skipWhenHidden}
       onPointerDown={(e) => {
         pointerDownPos.current = { x: e.clientX, y: e.clientY }
       }}
@@ -465,15 +481,17 @@ export const InstancedGLBModel = memo(function InstancedGLBModel({
       ))}
 
       {/* Render a single clone at the selected position for the outline effect */}
-      {selectedInstance && selectedScene && (
-        <ModifiedSelect enabled>
-          <group position={selectedInstance.position}>
-            <group ref={selectedGroupRef}>
-              <primitive object={selectedScene} />
-            </group>
+      <ModifiedSelect
+        enabled={visible && !!selectedInstance}
+        visible={!!selectedInstance}
+        raycast={skipWhenHidden}
+      >
+        <group position={selectedInstance?.position}>
+          <group ref={selectedGroupRef}>
+            <primitive object={selectedScene} />
           </group>
-        </ModifiedSelect>
-      )}
+        </group>
+      </ModifiedSelect>
     </group>
   )
 })

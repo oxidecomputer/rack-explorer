@@ -56,6 +56,10 @@ for instances.
   ships. Custom shaders are TSL node materials; GLSL (`ShaderMaterial`, `onBeforeCompile`,
   `<Grid>` and similar drei components) doesn't work
 - `SelectableGLBModel` — renders a single GLB model
+- Views are hidden (`visible` prop), not unmounted, so switching between the rack and a
+  drill-in rebuilds nothing. `DrillInView` holds the sled and switch interiors, mounted and
+  compiled in idle time (`FramePipeline.prepare`). three still raycasts hidden objects: give
+  hideable groups `raycast={skipWhenHidden}`
 - `InstancedGLBModel` — efficient instanced rendering for repeated components (single draw
   call for ~32 instances), culling instances outside the view
 - GPU tier detection (`@pmndrs/detect-gpu`) adjusts DPR and post-processing

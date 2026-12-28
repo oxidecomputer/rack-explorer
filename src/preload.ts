@@ -9,6 +9,7 @@
 import { useLoader } from '@react-three/fiber'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 
+import { preloadTextures } from './components/textureApply'
 import {
   componentTree,
   getDescendantModels,
@@ -45,29 +46,19 @@ export function preloadRackModels(include: (model: ModelConfig) => boolean = () 
   }
 }
 
-/** Warm the cache for every drill-in view (sled internals, switch internals)
- *  once the browser is idle, so the first drill-in doesn't suspend the scene
- *  on a network fetch + decode. */
-export function prefetchDrillInModels(
+/** Fetch and decode the models of every drill-in view (sled internals, switch
+ *  internals), and every external texture. Resolves when the textures are ready;
+ *  models still loading suspend the view that uses them. Cheap to call again. */
+export async function prefetchDrillInModels(
   include: (model: ModelConfig) => boolean = () => true,
 ) {
-  return onIdle(() => {
-    for (const child of componentTree.children ?? []) {
-      if (!child.children) continue
-      for (const { model } of getDescendantModels(child.id)) {
-        if (include(model)) preloadModel(model.path)
-      }
+  const textures: Promise<unknown>[] = []
+  for (const child of componentTree.children ?? []) {
+    const inside = getDescendantModels(child.id).map(({ model }) => model)
+    for (const model of [...getNodeModels(child), ...inside].filter(include)) {
+      preloadModel(model.path)
+      if (model.textures) textures.push(preloadTextures(model.textures))
     }
-  })
-}
-
-/** requestIdleCallback with a fallback for browsers without it (Safari).
- *  Returns a canceller. */
-export function onIdle(fn: () => void, timeout = 2000): () => void {
-  if (typeof window.requestIdleCallback === 'function') {
-    const handle = window.requestIdleCallback(fn, { timeout })
-    return () => window.cancelIdleCallback(handle)
   }
-  const handle = window.setTimeout(fn, 200)
-  return () => window.clearTimeout(handle)
+  await Promise.allSettled(textures)
 }
